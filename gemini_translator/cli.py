@@ -993,8 +993,20 @@ def _merge_into_authoritative(path: str, new_terms: list) -> dict:
     generator must never silently overwrite them. Returns merge stats.
     """
     existing = _load_json_file(path, default=[])
+    # Глоссарии живут в двух форматах: список записей и словарь {оригинал: запись}
+    # (registry.json проекта pow — именно словарь). Приводим словарь к списку,
+    # сохраняя его же схему записей; молча писать «плоский» список поверх словаря нельзя.
+    was_dict = isinstance(existing, dict)
+    if was_dict:
+        dict_entries = existing
+        existing = []
+        for original, entry in dict_entries.items():
+            if isinstance(entry, dict):
+                existing.append({**entry, "original": str(entry.get("original") or entry.get("key") or original)})
+            else:
+                existing.append({"original": str(original), "rus": str(entry or "")})
     if not isinstance(existing, list):
-        raise CliError(f"Authoritative glossary must be a JSON list: {path}")
+        raise CliError(f"Authoritative glossary must be a JSON list or object: {path}")
 
     known = {
         str(e.get("original", "")).strip().lower()
@@ -1019,8 +1031,13 @@ def _merge_into_authoritative(path: str, new_terms: list) -> dict:
     if added:
         backup = f"{path}.bak-glossary-{int(time.time())}"
         shutil.copy2(path, backup)
+        merged = existing + added
+        if was_dict:
+            # Возвращаем исходный формат словаря: {оригинал: запись}.
+            merged = {str(e.get("original") or e.get("key")): {k: v for k, v in e.items() if k != "original"}
+                      for e in merged}
         with open(path, "w", encoding="utf-8") as fh:
-            json.dump(existing + added, fh, ensure_ascii=False, indent=2)
+            json.dump(merged, fh, ensure_ascii=False, indent=2)
     else:
         backup = None
 
@@ -1200,6 +1217,30 @@ def command_glossary(args) -> dict:
         raise
 
 
+def _store_review_result(args, project_folder, chapter_rel, res, results):
+    """Пишет результат ревью главы: apply → поверх translated, иначе *_reviewed."""
+    if res.get("ok") and res.get("html"):
+        src_file = res.get("source_file")
+        if src_file and args.apply:
+            backup_dir = os.path.join(project_folder, "prereview_backups")
+            os.makedirs(backup_dir, exist_ok=True)
+            backup = os.path.join(backup_dir, os.path.basename(src_file) + ".orig")
+            if not os.path.exists(backup):
+                Path(backup).write_text(Path(src_file).read_text(encoding="utf-8"), encoding="utf-8")
+            Path(src_file).write_text(res["html"], encoding="utf-8")
+            res["applied"] = True
+            res["backup"] = backup
+            res["output"] = src_file
+        elif src_file:
+            stem, ext = os.path.splitext(src_file)
+            out_file = f"{stem}_reviewed{ext or '.html'}"
+            Path(out_file).write_text(res["html"], encoding="utf-8")
+            res["applied"] = False
+            res["output"] = out_file
+    res.pop("html", None)
+    results.append(res)
+
+
 def command_review(args) -> dict:
     """Verify finished translations of a package against the CN source.
 
@@ -1262,8 +1303,55 @@ def command_review(args) -> dict:
 
         suffix = _resolve_build_suffix(args) or provider_conf.get("file_suffix")
 
+        # Пакет глав: --chapter-package N склеивает N соседних глав в ОДИН
+        # запрос (как translate --mode batch), потом результат режется по
+        # границе глав. Без флага — по одной, как раньше.
+        pkg = int(getattr(args, "chapter_package", 0) or 0)
+        if pkg > 1 and args.chapters == "translated":
+            # "translated" отбирает главы по любой версии — пакет собираем только
+            # из СОСЕДНИХ номеров, иначе в один запрос попадут дыры из прошлых глав.
+            numbered = []
+            for c in chapters:
+                m = re.search(r"(\d+)", os.path.basename(c))
+                if m:
+                    numbered.append((int(m.group(1)), c))
+            if numbered:
+                start = numbered[0]
+                chapters = [c for num, c in numbered if start[0] <= num < start[0] + pkg * len(numbered)]
+        groups = [chapters[i:i + pkg] for i in range(0, len(chapters), pkg)] if pkg > 1 else [[c] for c in chapters]
+
+        # Сверка числа абзацев cn↔перевод имеет смысл только для латинских оригиналов
+        # (en/…): там абзац = абзац. Для zh/ja оригинал дробит мысль иначе, число
+        # совпадает случайно; для таких книг сверка выключена, сеткой занимается
+        # стадия repair (bookpipe). --para-check on/off переопределяет в обе стороны.
+        para_check = getattr(args, "para_check", None) or (
+            "off" if (getattr(args, "source_lang", None) or "").startswith(("zh", "ja"))
+            else "on")
+
         results = []
-        for chapter_rel in chapters:
+        for group in groups:
+            if len(group) > 1:
+                res_bundle = review_mod.review_package(
+                    cn_epub=epub_path,
+                    chapters=group,
+                    project_folder=project_folder,
+                    pm=pm,
+                    suffix=suffix,
+                    glossary=glossary,
+                    prompt_template=prompt_template,
+                    endpoint=endpoint,
+                    headers=headers,
+                    model_id=model_id,
+                    project_rules=project_rules,
+                    timeout=args.timeout or review_mod.DEFAULT_TIMEOUT,
+                    anthropic=anthropic_transport,
+                    para_check=para_check,
+                )
+                for (chapter_rel, res) in res_bundle:
+                    _store_review_result(args, project_folder, chapter_rel, res, results)
+                continue
+
+            chapter_rel = group[0]
             # Same lookup build_epub uses, so review reads exactly the file that
             # assembly would pick up.
             versions = pm.get_versions_for_original(chapter_rel)
@@ -1294,6 +1382,7 @@ def command_review(args) -> dict:
                 project_rules=project_rules,
                 timeout=args.timeout or review_mod.DEFAULT_TIMEOUT,
                 anthropic=anthropic_transport,
+                para_check=para_check,
             )
 
             if res.get("ok") and res.get("html"):
@@ -1570,8 +1659,6 @@ def command_pipeline(args) -> dict:
             "--project", project_folder,
             "--epub", epub_path,
             "--export-to", glossary,
-            # Gate по будущим главам в конвейере снят: книга догнала онгоинг, проверять
-            # нечего, а термин, встретившийся один раз, отсекать нельзя (--min-ahead → 0).
         ]
         rc, h_out = run_sub_cmd(harvest_cmd, f"/tmp/hr{ch_num}-harvest.log")
         if rc == 0:
@@ -1631,15 +1718,26 @@ def command_pipeline(args) -> dict:
                 is_safety = any(k in out.lower() for k in (
                     "contentfiltererror", "safety", "content policy", "filter", "blocked", "0 tokens", "пустой ответ"
                 ))
-                if is_safety or attempt >= 2:
-                    reason = "safety filter" if is_safety else "исчерпаны попытки Gemini"
+                # Модель стартовала и не выдала ни символа до первого-токен-дедлайна
+                # (review.py, AGY_FIRST_TOKEN_TIMEOUT). Это не «сбой сети»:
+                # повторять ту же модель бессмысленно — снижаемся сразу.
+                is_silent = ("silent_model" in out) or ("не выдал ни одного символа" in out)
+                # Молчание снижает только agy/High -> Medium (ветка ниже), а не
+                # уводит сразу на чужой провайдер.
+                if is_safety or (attempt >= 2 and not (stage_provider == "agy" and "High" in str(stage_model))):
+                    reason = ("safety filter" if is_safety else
+                              "модель молчит" if is_silent else "исчерпаны попытки Gemini")
                     print(f"  [{name}] сбой {stage_provider} ({reason}), переключаемся на fallback {fallback_p} ({fallback_m})...")
                     stage_provider = fallback_p
                     stage_model = fallback_m
                 else:
                     if stage_provider == "agy" and "High" in str(stage_model):
+                        # Молчание — повод снизиться сразу; сетевой сбой — тоже,
+                        # раньше это ветка и так давала Medium.
                         stage_model = "Gemini 3.8 Flash (Medium)"
-                        print(f"  [{name}] сбой {stage_provider} (High), переключаемся на {stage_model}...")
+                        tag = "молчит" if is_silent else "сбой"
+                        print(f"  [{name}] {tag} {stage_provider}/High, "
+                              f"снижаем до {stage_model}...")
                     else:
                         print(f"  [{name}] сетевой сбой {stage_provider}, повторная попытка...")
             time.sleep(3)
@@ -1785,8 +1883,28 @@ def build_parser() -> argparse.ArgumentParser:
     review.add_argument("--suffix", help="Explicit translation_map suffix to review.")
     review.add_argument("--rules-file", help="Optional per-novel rules file injected into the prompt's {rules} block. Keeps the review prompt itself book-agnostic.")
     review.add_argument("--timeout", type=int, help="Per-chapter API timeout in seconds.")
+    review.add_argument("--source-lang", default=None, dest="source_lang",
+                        help="Язык оригинала книги (zh/en/ja/…). От него зависит сверка абзацев: "
+                             "для zh/ja она по умолчанию выключена (абзац не совпадает с абзацем перевода).")
+    review.add_argument("--para-check", choices=("on", "off"), default=None, dest="para_check",
+                        help="Сверка числа абзацев cn↔перевод в ответе модели. "
+                             "По умолчанию off для zh/ja, on для остальных.")
+    review.add_argument("--chapter-package", type=int, default=0, dest="chapter_package",
+                        help="Review N consecutive chapters in ONE model call (split back by markers). 0/1 = one chapter per call.")
     review.add_argument("--apply", action="store_true", help="Overwrite the translated file in place (keeps a .prereview backup) so the reviewed text is what gets inserted. Without this, writes a separate _reviewed.html for inspection.")
     review.set_defaults(func=command_review)
+
+    realign = subparsers.add_parser(
+        "realign", help="Bring the translation's <p> grid back to the source chapter (model stage).")
+    _add_common_project_args(realign)
+    _add_common_run_args(realign)
+    realign.add_argument("--suffix", help="translation_map/file suffix to realign (default: provider suffix).")
+    realign.add_argument("--timeout", type=int, help="Per-chapter API timeout in seconds.")
+    realign.add_argument("--apply", action="store_true",
+                         help="Overwrite the source file in place (keeps a prerealign_backups copy).")
+    realign.add_argument("--verbose", action="store_true",
+                         help="Print the exact prompt and the model reply (stderr) for debugging.")
+    realign.set_defaults(func=command_realign)
 
     glossary = subparsers.add_parser("glossary", help="Extract new glossary terms from chapters using the program's glossary engine, and optionally supplement the authoritative glossary file.")
     _add_common_project_args(glossary)
@@ -1885,7 +2003,10 @@ def build_parser() -> argparse.ArgumentParser:
         flat: list[dict] = []
         by_key: dict[str, dict] = {}
         conflicts: list[dict] = []
-        for rel in sorted(harvested):
+        # Ревью видело полный текст последним — при конфликте его вариант главнее.
+        # Порядок: сначала _reviewed-файлы, затем _translated.
+        ordered = sorted(harvested, key=lambda r: (0 if "_reviewed" in r else 1, r))
+        for rel in ordered:
             for t in harvested[rel]:
                 key = t["original"].lower()
                 t = dict(t)
@@ -1952,7 +2073,7 @@ def build_parser() -> argparse.ArgumentParser:
     harvest.add_argument("--epub", required=True, help="Source EPUB, used for the recurrence gate (chapters after the harvested ones).")
     harvest.add_argument("--project", required=True)
     harvest.add_argument("--export-to", help="Authoritative glossary JSON to supplement with accepted terms (timestamped .bak first). Without this flag the harvest is report-only.")
-    harvest.add_argument("--min-ahead", type=int, default=0, help="Recurrence gate: keep a new term only if it occurs at least N times in the chapters AFTER the harvested ones. 0 (default) disables the gate — the book is caught up to the ongoing release, so there is nothing ahead to scan and a term seen once is still a term.")
+    harvest.add_argument("--min-ahead", type=int, default=0, help="Recurrence gate: keep a new term only if it occurs at least N times in the chapters AFTER the harvested ones. 0 (default) disables the gate — a term seen once is still a term, and the API only sees the harvested package.")
     harvest.add_argument("--ahead-limit", type=int, default=0, help="Scan at most N following chapters for the recurrence gate; 0 scans to the end of the book.")
     harvest.set_defaults(func=command_harvest_terms)
 
@@ -1987,6 +2108,104 @@ def build_parser() -> argparse.ArgumentParser:
     pipeline.set_defaults(func=command_pipeline)
 
     return parser
+
+
+def command_realign(args) -> dict:
+    """Привести разметку перевода к оригиналу: число <p> строго как в источнике.
+
+    Отдельная стадия после polish (или вместо него, если сетка абзацев поплыла).
+    Работает на файлах проекта: берёт `<stem>_translated_<suffix>.(html|xhtml)`,
+    сверяет текст «до/после» (модель не имеет права переписывать), пишет
+    результат в то же имя при `--apply` либо рядом как `_realigned.html`.
+    """
+    from . import realign as realign_mod
+    from . import review as review_mod
+
+    runtime = HeadlessRuntime()
+    app = runtime.bootstrap(include_engine=False)
+    try:
+        project_folder = _abs_path(args.project)
+        epub_path = _abs_path(args.epub)
+        pm = _project_manager(project_folder)
+
+        chapters = select_chapters(
+            epub_path, pm, mode=args.chapters,
+            patterns=args.chapter or [], offset=args.offset, limit=args.limit,
+        )
+        if not chapters:
+            raise CliError("No chapters selected for realign.")
+        prompt_path = args.prompt_file or os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "config", "default_realign_prompt.txt")
+        prompt_template = Path(prompt_path).read_text(encoding="utf-8")
+
+        api_config = _ensure_api_config_initialized()
+        saved_settings = app.settings_manager.load_settings() or {}
+        provider_id = _resolve_provider(api_config, saved_settings, args.provider)
+        model_name, model_config = _resolve_model(
+            api_config, provider_id, saved_settings, args.model
+        )
+        provider_conf = api_config.api_providers().get(provider_id) or {}
+        endpoint = review_mod.resolve_endpoint(provider_id, provider_conf)
+        anthropic_transport = review_mod.is_anthropic_provider(
+            provider_id, provider_conf, endpoint
+        )
+        keys = _resolve_api_keys(
+            api_config, app.settings_manager, provider_id, saved_settings, args
+        )
+        headers = review_mod.build_headers(
+            provider_id, keys[0] if keys else None, anthropic=anthropic_transport
+        )
+        model_id = model_config.get("id") or model_name
+        suffix = args.suffix or provider_conf.get("file_suffix") or "_translated_ar"
+        if not suffix.startswith("_translated_"):
+            suffix = f"_translated_{suffix}"
+
+        results = []
+        for chapter_rel in chapters:
+            stem = os.path.splitext(os.path.basename(chapter_rel))[0]
+            src = None
+            for ext in (".html", ".xhtml"):
+                cand = os.path.join(project_folder, "EPUB", f"{stem}{suffix}{ext}")
+                if os.path.isfile(cand) and os.path.getsize(cand) > 0:
+                    src = cand
+                    break
+            if src is None:
+                results.append({"chapter": chapter_rel, "ok": False,
+                                "status": "missing_file", "suffix": suffix})
+                continue
+            html_text = Path(src).read_text(encoding="utf-8")
+            res = realign_mod.realign_chapter(
+                source_epub=epub_path, chapter_rel=chapter_rel,
+                translated_html=html_text, prompt_template=prompt_template,
+                endpoint=endpoint, headers=headers, model_id=model_id,
+                timeout=args.timeout or review_mod.DEFAULT_TIMEOUT,
+                anthropic=anthropic_transport,
+                verbose=bool(getattr(args, "verbose", False)),
+            )
+            out_html = res.pop("output", None)
+            if res.get("ok") and out_html:
+                if args.apply:
+                    backup_dir = os.path.join(project_folder, "prerealign_backups")
+                    os.makedirs(backup_dir, exist_ok=True)
+                    backup = os.path.join(backup_dir, os.path.basename(src) + ".orig")
+                    if not os.path.exists(backup):
+                        shutil.copy2(src, backup)
+                    Path(src).write_text(out_html, encoding="utf-8")
+                    res["written"] = src
+                else:
+                    dst = os.path.join(
+                        project_folder, "EPUB",
+                        f"{stem}{suffix}_realigned{os.path.splitext(src)[1]}")
+                    Path(dst).write_text(out_html, encoding="utf-8")
+                    res["written"] = dst
+            results.append(res)
+
+        ok = all(r.get("ok") for r in results)
+        return {"ok": ok, "command": "realign", "provider": provider_id,
+                "model": model_id, "apply": bool(args.apply), "results": results}
+    finally:
+        runtime.shutdown()
 
 
 def main(argv: list[str] | None = None) -> int:

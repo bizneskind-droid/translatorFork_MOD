@@ -29,10 +29,14 @@ from __future__ import annotations
 import html
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import threading
+import time
 import urllib.error
 import urllib.request
 import zipfile
@@ -206,6 +210,10 @@ class EmptyContentError(RuntimeError):
     """DS4F выжег бюджет на reasoning и вернул пустой content."""
 
 
+class SilentModelError(EmptyContentError):
+    """Модель не выдала ни одного символа до первого-токен-дедлайна."""
+
+
 def _call_model_anthropic(endpoint: str, headers: dict, model_id: str,
                           prompt: str, max_tokens: int,
                           timeout: int = DEFAULT_TIMEOUT) -> str:
@@ -286,17 +294,43 @@ def _call_model_anthropic(endpoint: str, headers: dict, model_id: str,
 
 
 # Жёсткий запрет инструментов на уровне промпта для agy в review/polish
+# Нейтральная формулировка: жёсткое «NO tools / do NOT call any tool» глушит
+# agy — на прогоне гл.236 модель (и high, и medium) не выдаёт ни одного символа,
+# без директивы отвечает за 76–110 с. Формат ответа задаёт сам промпт, поэтому
+# здесь — только напоминание ответить текстом, без запретов восклицанием.
 _NO_TOOLS_DIRECTIVE = (
-    "\n\n## TOOL POLICY (STRICT)\n"
-    "You have NO tools available. Do NOT call any tool "
-    "(no run_command, view_file, write_to_file, grep_search, or any function call).\n"
-    "Return the full edited HTML chapter DIRECTLY as your text answer only. "
-    "Do not attempt to save, write, or store the result anywhere — "
-    "output it inline as plain text/HTML as instructed above.\n"
+    "\n\nВерни результат ответом в чате: полный HTML главы, "
+    "отформатированный согласно правилам выше, без комментариев вокруг.\n"
 )
 
 
+def _feed_stdin(proc, text: str) -> None:
+    """Пишем промпт в stdin из отдельного потока.
+
+    Промпт стадии review — ~40 КБ UTF-8, это близко к размеру буфера трубы.
+    Запись в главном потоке, пока читается stdout, даёт взаимный дедлок:
+    agy ждёт остаток stdin, а мы ждём его stdout.
+    """
+    try:
+        proc.stdin.write(text)
+        proc.stdin.close()
+    except (BrokenPipeError, ValueError, OSError):
+        pass
+
+
+def _pump_lines(stream, q) -> None:
+    """Читаем stdout построчно в очередь; None — конец потока."""
+    try:
+        for line in stream:
+            q.put(line)
+    except Exception:
+        pass
+    finally:
+        q.put(None)
+
+
 def _call_model_agy(model_id: str, prompt: str, timeout: int = DEFAULT_TIMEOUT) -> str:
+    _call_model_agy._last_silent = False
     bin_path = shutil.which("agy") or os.path.expanduser("~/.local/bin/agy")
     if not os.path.isfile(bin_path) or not os.access(bin_path, os.X_OK):
         raise RuntimeError(f"agy CLI binary not found at {bin_path}")
@@ -307,50 +341,104 @@ def _call_model_agy(model_id: str, prompt: str, timeout: int = DEFAULT_TIMEOUT) 
         cmd.extend(["--model", str(model_id)])
 
     workdir = tempfile.mkdtemp(prefix="agy_review_work_")
+    # 2026-10-26: `subprocess.run` здесь был главной ловушкой. agy отдаёт событие
+    # `result` и НЕ завершает процесс: замерено на промпте gl.236 —
+    # result на 124 с, процесс жив ещё 156 с и дальше (убит по таймауту).
+    # `subprocess.run` ждёт именно выхода процесса, поэтому готовый ответ
+    # превращался в `agy timeout after Ns` → провайдер считался упавшим и стадия
+    # уходила на boss. Теперь stdout читается построчно и agy гасится сразу
+    # после `result`; таймаут остаётся только на ожидание первого ответа.
+    proc = None
+    collected_text = ""
+    final_result = ""
+    got_result = False
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             cmd,
-            input=full_prompt.encode("utf-8"),
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             cwd=workdir,
-            timeout=timeout,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
         )
-    except subprocess.TimeoutExpired:
-        raise RuntimeError(f"agy timeout after {timeout}s")
+        threading.Thread(target=_feed_stdin, args=(proc, full_prompt), daemon=True).start()
+        q: queue.Queue = queue.Queue()
+        threading.Thread(target=_pump_lines, args=(proc.stdout, q), daemon=True).start()
+        err_holder: list[str] = []
+        threading.Thread(target=lambda: err_holder.append(proc.stderr.read() or ""),
+                         daemon=True).start()
+
+        started = time.monotonic()
+        # Сколько ждать ПЕРВЫЙ символ ответа. Переопределяется env.
+        silent_limit = int(os.environ.get("AGY_FIRST_TOKEN_TIMEOUT", "150"))
+        got_any_text = False
+        deadline = started + timeout
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise RuntimeError(f"agy timeout after {timeout}s")
+            try:
+                line = q.get(timeout=min(left, 1.0))
+            except queue.Empty:
+                # «Мёртвая тишина»: agy стартовал (init), но не выдал ни одного
+                # символа. На рабочем промпте первый text_delta приходит на
+                # ~110 с, а модель-пустышка молчит до конца таймаута (замерено:
+                # gemini-3.8-flash-high на промпте гл.236 — 0 символов за 290 с,
+                # flash-medium на том же промпте — 7178 символов за 124 с).
+                # Поэтому ограничиваем не паузу между токенами, а ВРЕМЯ ДО
+                # ПЕРВОГО СИМВОЛА; после первого дельта ждём как раньше.
+                # Отдельный класс ошибки: это не «модель устала», а мёртвая
+                # модель. cli.execute_stage по нему сразу снижает High -> Medium,
+                # не тратя вторую попытку на ту же тишину.
+                if not got_any_text and (time.monotonic() - started) > silent_limit:
+                    _call_model_agy._last_silent = True
+                    raise SilentModelError(
+                        f"agy не выдал ни одного символа за {silent_limit}s "
+                        f"(модель {model_id}, промпт {len(full_prompt)} симв.) — "
+                        f"похоже на нерабочую модель")
+                continue
+            if line is None:
+                break
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            if event.get("event") == "result":
+                res = event.get("result") or {}
+                final_result = res.get("response") or ""
+                got_result = True
+                got_any_text = got_any_text or bool(final_result.strip())
+                break
+            if event.get("event") == "step_update":
+                step = event.get("step_update") or {}
+                delta = step.get("text_delta") or ""
+                if delta:
+                    got_any_text = True
+                    collected_text += delta
     finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+        if proc is not None:
+            try:
+                proc.wait(timeout=10)
+            except Exception:
+                pass
         shutil.rmtree(workdir, ignore_errors=True)
-
-    if proc.returncode != 0:
-        err = proc.stderr.decode("utf-8", "replace")[:500]
-        raise RuntimeError(f"agy failed with code {proc.returncode}: {err}")
-
-    out_lines = proc.stdout.decode("utf-8", "replace").splitlines()
-    collected_text = ""
-    final_result = ""
-    for line in out_lines:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(event, dict):
-            continue
-        if event.get("event") == "result":
-            res = event.get("result") or {}
-            final_result = res.get("response") or ""
-        elif event.get("event") == "step_update":
-            step = event.get("step_update") or {}
-            delta = step.get("text_delta") or ""
-            if delta:
-                collected_text += delta
 
     content = collected_text if len(collected_text.strip()) >= len(final_result.strip()) else final_result
 
     if not content:
-        raise EmptyContentError(f"пустой ответ agy (code={proc.returncode})")
+        err = ""
+        if got_result:
+            err = " (событие result пустое)"
+        raise EmptyContentError(f"пустой ответ agy{err}")
     return content
 
 
@@ -430,6 +518,161 @@ def extract_html(reply: str) -> str:
     return text.strip()
 
 
+def review_package(*, cn_epub: str, chapters: list[str], project_folder: str,
+                   pm, suffix: str | None, glossary: dict[str, dict],
+                   prompt_template: str, endpoint: str, headers: dict,
+                   model_id: str, project_rules: str = "",
+                   timeout: int = DEFAULT_TIMEOUT,
+                   anthropic: bool = False,
+                   boundary_marker: str = "===== CHAPTER {n} =====",
+                   max_chars: int = 45000,
+                   para_check: str = "on") -> list[tuple[str, dict]]:
+    """Review several consecutive chapters in ONE model call.
+
+    The model gets every chapter's CN source and translated HTML in a single
+    request, separated by `boundary_marker`; the reply is split on the same
+    markers and each slice runs through the same paragraph invariant as a
+    single-chapter review. Falls back to per-chapter results with `ok: False`
+    when a chapter file is missing or the reply cannot be split cleanly —
+    the caller may then re-run those chapters individually.
+    """
+    from .cli import CliError
+
+    # ---- collect inputs (same suffix lookup as build_epub)
+    items = []
+    for chapter_rel in chapters:
+        versions = pm.get_versions_for_original(chapter_rel) or {}
+        rel_path = None
+        if suffix:
+            for s, rel in versions.items():
+                if s == suffix or s.endswith(suffix.replace("_translated", "")):
+                    rel_path = rel
+                    break
+        if not rel_path:
+            cand = [rel for s, rel in versions.items()
+                    if "_translated_" in rel and "reviewed" not in rel]
+            rel_path = sorted(cand)[0] if cand else None
+        if not rel_path:
+            items.append((chapter_rel, None, None))
+            continue
+        src_file = os.path.join(project_folder, rel_path)
+        if not os.path.exists(src_file):
+            items.append((chapter_rel, None, None))
+            continue
+        items.append((chapter_rel, src_file, Path(src_file).read_text(encoding="utf-8")))
+
+    usable = [(c, f, t) for c, f, t in items if t is not None]
+    if len(usable) < 2:
+        return [(c, {"chapter": c, "ok": False, "status": "no_translation",
+                     "source_file": f}) for c, f, t in items]
+
+    # ---- one prompt for the whole package
+    src_blocks, out_blocks, total_chars = [], [], 0
+    for chapter_rel, _f, html_text in usable:
+        cn_text = cn_chapter_text(cn_epub, chapter_rel)
+        src_blocks.append(boundary_marker.format(n=chapter_rel) + "\n" + cn_text)
+        out_blocks.append(boundary_marker.format(n=chapter_rel) + "\n" + html_text)
+        total_chars += len(cn_text) + len(html_text)
+    if total_chars > max_chars:
+        return [(c, {"chapter": c, "ok": False, "status": "package_too_large",
+                     "chars": total_chars, "source_file": f}) for c, f, t in items]
+
+    joined_cn = "\n".join(src_blocks)
+    entries = scope_glossary(glossary, joined_cn)
+    paras_src = {c: count_paragraphs(t) for c, _f, t in usable}
+    paras_en = {}
+    for c, _f, _t in usable:
+        try:
+            paras_en[c] = source_paragraph_count(cn_epub, c)
+        except Exception:
+            paras_en[c] = paras_src[c]
+
+    # Замена ОДНИМ проходом: иначе "{source}" (подстрока "{source_paras}")
+    # вставил бы весь оригинал внутри строки словаря счётчиков.
+    values = {"{glossary}": format_glossary(entries),
+              "{rules}": project_rules or "(дополнительных правил нет)",
+              "{source_paras}": json.dumps(paras_en, ensure_ascii=False),
+              "{source}": joined_cn,
+              "{input_paras}": json.dumps(paras_src, ensure_ascii=False),
+              "{text}": "\n".join(out_blocks)}
+    prompt = re.sub(r"\{(?:glossary|rules|source_paras|source|input_paras|text)\}",
+                    lambda m: values[m.group(0)], prompt_template)
+
+    budget = min(60000, max(28000, total_chars))
+    last_error, reply = None, None
+    for _attempt in range(3):
+        try:
+            reply = call_model(endpoint, headers, model_id, prompt, budget,
+                               timeout, anthropic=anthropic)
+            break
+        except EmptyContentError as exc:
+            last_error = exc
+            continue
+        except Exception as exc:
+            return [(c, {"chapter": c, "ok": False, "status": "api_error",
+                         "error": str(exc), "source_file": f}) for c, f, t in items]
+    if reply is None:
+        return [(c, {"chapter": c, "ok": False, "status": "api_error",
+                     "error": "3 попытки: %s" % last_error, "source_file": f}) for c, f, t in items]
+
+    # Маркеры режем ДО extract_html: он срезает всё до первого HTML-тега и
+    # съел бы заголовок первой главы вместе с маркером.
+    marker_re = re.compile(r"^\s*" + re.escape(boundary_marker).replace(re.escape("{n}"), r"(.+?)") + r"\s*$", re.M)
+    marks = list(marker_re.finditer(reply))
+    found = {}
+    for i, m in enumerate(marks):
+        end = marks[i + 1].start() if i + 1 < len(marks) else len(reply)
+        found[m.group(1).strip()] = reply[m.end():end]
+
+    results = []
+    for chapter_rel, src_file, html_text in items:
+        if html_text is None:
+            results.append((chapter_rel, {"chapter": chapter_rel, "ok": False,
+                                          "status": "no_translation", "source_file": src_file}))
+            continue
+        body = found.get(chapter_rel)
+        if body is None:
+            results.append((chapter_rel, {"chapter": chapter_rel, "ok": False,
+                                          "status": "package_split_failed", "source_file": src_file}))
+            continue
+        body = extract_html(body)
+        out_paras = count_paragraphs(body)
+        if out_paras == 0:
+            # Модель стартовала, но не выдала ни символа — это мёртвая модель,
+            # а не «пустой ответ». cli.execute_stage снижает High -> Medium по
+            # статусу silent_model, не тратя вторую попытку на ту же тишину.
+            silent = bool(getattr(_call_model_agy, "_last_silent", False))
+            results.append((chapter_rel, {"chapter": chapter_rel, "ok": False,
+                                          "status": "silent_model" if silent else "empty_reply",
+                                          "source_file": src_file}))
+            continue
+        src_p, en_p = paras_src[chapter_rel], paras_en[chapter_rel]
+        if para_check != "off" and out_paras != src_p and out_paras != en_p:
+            results.append((chapter_rel, {"chapter": chapter_rel, "ok": False,
+                                          "status": "paragraph_mismatch",
+                                          "source_paragraphs": src_p,
+                                          "review_paragraphs": out_paras,
+                                          "en_paragraphs": en_p,
+                                          "source_file": src_file}))
+            continue
+        counts_match = out_paras == src_p
+        changed = body.strip() != html_text.strip()
+        edits = diff_paragraphs(html_text, body) if (changed and counts_match) else []
+        results.append((chapter_rel, {"chapter": chapter_rel, "ok": True,
+                                      "status": "changed" if changed else "unchanged",
+                                      "package": len(usable),
+                                      "source_paragraphs": src_p,
+                                      "review_paragraphs": out_paras,
+                                      "en_paragraphs": en_p,
+                                      "merged_paragraphs": src_p - out_paras if out_paras < src_p else 0,
+                                      "glossary_terms": len(entries),
+                                      "edit_count": len(edits),
+                                      "edits": edits,
+                                      "source_file": src_file,
+                                      "html": body}))
+    return results
+
+
 # ------------------------------------------------------------------ single pass
 
 def paragraph_texts(html_text: str) -> list[str]:
@@ -467,7 +710,8 @@ def review_chapter(*, cn_epub: str, chapter_rel: str, translated_html: str,
                    endpoint: str, headers: dict, model_id: str,
                    project_rules: str = "",
                    timeout: int = DEFAULT_TIMEOUT,
-                   anthropic: bool = False) -> dict:
+                   anthropic: bool = False,
+                   para_check: str = "on") -> dict:
     """Review one chapter. Returns a result dict; never raises on model issues."""
     cn_text = cn_chapter_text(cn_epub, chapter_rel)
     entries = scope_glossary(glossary, cn_text)
@@ -519,7 +763,13 @@ def review_chapter(*, cn_epub: str, chapter_rel: str, translated_html: str,
             return {"chapter": chapter_rel, "ok": False, "status": "api_error",
                     "error": str(exc), "glossary_terms": len(entries)}
     if reply is None:
-        return {"chapter": chapter_rel, "ok": False, "status": "api_error",
+        # Молчание модели — не «сетевой сбой»: повторять ту же модель
+        # бессмысленно, cli.execute_stage по статусу silent_model снижает
+        # agy/High -> Medium сразу. Статус выводим из текста ошибки, потому что
+        # тут теряется тип исключения (SilentModelError -> EmptyContentError).
+        silent = "не выдал ни одного символа" in str(last_error)
+        return {"chapter": chapter_rel, "ok": False,
+                "status": "silent_model" if silent else "api_error",
                 "error": "3 попытки: %s" % last_error, "glossary_terms": len(entries)}
 
     cleaned = extract_html(reply)
@@ -534,7 +784,7 @@ def review_chapter(*, cn_epub: str, chapter_rel: str, translated_html: str,
     # from split tags, `…` fragments) — the source chapter's own count, which is
     # what assembly splices against. Growth past the input is always rejected.
     merged = src_paras - out_paras if out_paras < src_paras else 0
-    if out_paras != src_paras and out_paras != en_paras:
+    if para_check != "off" and out_paras != src_paras and out_paras != en_paras:
         return {"chapter": chapter_rel, "ok": False,
                 "status": "paragraph_mismatch",
                 "source_paragraphs": src_paras, "review_paragraphs": out_paras,
