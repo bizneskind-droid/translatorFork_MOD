@@ -986,6 +986,39 @@ def _glossary_entries_as_list(glossary: dict) -> list:
     return out
 
 
+def _term_key(term: str | None) -> str:
+    """Нормализованный ключ термина: схлопнутые пробелы, нижний регистр."""
+    return " ".join(str(term or "").split()).lower()
+
+
+def _term_variants(term: str | None) -> set:
+    """Ключи, под которыми один и тот же термин может уже стоять в глоссарии.
+
+    Оригинал приходит то в единственном, то во множественном числе:
+    «Remembrance» в 290-й против записи «Remembrances → Воспоминания» от 29.09.
+    Точное сравнение ключей этого не видит, и harvest молча добавлял вторую
+    статью с другим переводом («Припоминание»), после чего модель писала уже её.
+    """
+    key = _term_key(term)
+    if not key:
+        return set()
+    out = {key}
+    base = key
+    if base.endswith("'s"):
+        base = base[:-2]
+        out.add(base)
+    elif base.endswith("'"):
+        base = base[:-1]
+        out.add(base)
+    if base.endswith("ies") and len(base) > 4:
+        out.add(base[:-3] + "y")
+    if base.endswith("es") and len(base) > 3:
+        out.add(base[:-2])
+    if base.endswith("s") and not base.endswith("ss") and len(base) > 3:
+        out.add(base[:-1])
+    return out
+
+
 def _merge_into_authoritative(path: str, new_terms: list) -> dict:
     """Supplement-merge new terms into the authoritative glossary JSON.
 
@@ -1008,25 +1041,54 @@ def _merge_into_authoritative(path: str, new_terms: list) -> dict:
     if not isinstance(existing, list):
         raise CliError(f"Authoritative glossary must be a JSON list or object: {path}")
 
-    known = {
-        str(e.get("original", "")).strip().lower()
-        for e in existing if isinstance(e, dict) and e.get("original")
-    }
-    added = []
+    known = {}
+    variant_index = {}
+    for e in existing:
+        if not isinstance(e, dict) or not e.get("original"):
+            continue
+        known[_term_key(e.get("original"))] = e
+        for v in _term_variants(e.get("original")):
+            variant_index.setdefault(v, e)
+
+    added, conflicts = [], []
     for term in new_terms:
         if not isinstance(term, dict):
             continue
         original = str(term.get("original") or "").strip()
-        key = original.lower()
-        if not original or key in known:
+        key = _term_key(original)
+        if not original or not key:
             continue
-        known.add(key)
-        added.append({
+        # Сверка не только по точному ключу, но и по числовым/притяжательным
+        # вариантам: иначе «Remembrance» проходил мимо записи «Remembrances»
+        # и harvest добавлял вторую статью с другим переводом.
+        seen = None
+        for v in _term_variants(original):
+            seen = known.get(v) or variant_index.get(v)
+            if seen is not None:
+                break
+        if seen is not None:
+            existing_key = _term_key(seen.get("original"))
+            existing_rus = str(seen.get("rus") or "").strip()
+            new_rus = str(term.get("rus") or "").strip()
+            if existing_rus and new_rus and _term_key(existing_rus) != _term_key(new_rus):
+                conflicts.append({
+                    "original": original,
+                    "rus": new_rus,
+                    "existing_original": str(seen.get("original") or ""),
+                    "existing_rus": existing_rus,
+                    "reason": "variant_collision" if existing_key != key else "same_key_other_rus",
+                })
+            continue
+        entry = {
             "original": original,
             "rus": str(term.get("rus") or ""),
             "note": str(term.get("note") or ""),
             "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
-        })
+        }
+        added.append(entry)
+        known[key] = entry
+        for v in _term_variants(original):
+            variant_index.setdefault(v, entry)
 
     if added:
         backup = f"{path}.bak-glossary-{int(time.time())}"
@@ -1047,6 +1109,8 @@ def _merge_into_authoritative(path: str, new_terms: list) -> dict:
         "total": len(existing) + len(added),
         "backup": backup,
         "added_terms": added,
+        "conflicts": conflicts,
+        "conflict_count": len(conflicts),
     }
 
 
