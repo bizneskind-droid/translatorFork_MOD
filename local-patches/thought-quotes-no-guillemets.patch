@@ -1,0 +1,48 @@
+diff --git a/config/hundred_reigns_polish_prompt.txt b/config/hundred_reigns_polish_prompt.txt
+index 4ba5083..c33577a 100644
+--- a/config/hundred_reigns_polish_prompt.txt
++++ b/config/hundred_reigns_polish_prompt.txt
+@@ -108,7 +108,7 @@ LitRPG-блоки («Вы открыли Класс...», `Сила B, Живу
+   ТОЛЬКО там, где в источнике прямая речь — повествование от третьего лица тире
+   НЕ получает (`«…магию на ваших вещах.» In truth, Simon had…` → «…вещах». На
+   самом деле Саймон…», НЕ «— На самом деле Саймон…»);
+-- мысли и цитаты — в «ёлочках», курсив — как в источнике;
++- мысли — ТОЛЬКО курсив, без «ёлочек»: `<em>Мысль</em>`, НЕ `«Мысль»`, НЕ `«<em>Мысль</em>»`, НЕ `<em>«Мысль»</em>`; ёлочки — только для того, что источник сам взял в кавычки (цитата внутри мысли, чужая реплика по памяти, телепатия, называемый термин); курсив — как в источнике;
+ - разрыв прямой речи мыслями или невысказанным монологом внутри одного <p>:
+   если прямая речь в оригинале прерывается мыслями героя, а затем продолжается
+   («“Speech 1.” Thoughts. “Speech 2.”»), обособлять внутренние мысли курсивом и тире:
+diff --git a/config/hundred_reigns_prompt.txt b/config/hundred_reigns_prompt.txt
+index b9ad92c..8b9c9ce 100644
+--- a/config/hundred_reigns_prompt.txt
++++ b/config/hundred_reigns_prompt.txt
+@@ -57,7 +57,7 @@ Consult this data for vocabulary consistency.
+     **CRITICAL:** In English web serials, author often writes unvoiced thoughts without italics between quotes. You MUST wrap them in `<em>...</em>` and dashes EVEN IF the English source has no `<em>` tag! Never leave thoughts un-italicized or glued to spoken dialogue (e.g. `— Реплика. Мысли...` or `— Реплика. — Мысли без курсива. — Реплика`).
+     This clearly distinguishes unvoiced internal reflections from spoken dialogue while preserving the 1:1 `<p>` paragraph count.
+ *   **Unvoiced thoughts / internal monologue (`thought Simon` / `he realized`):**
+-    When a character is thinking to themselves rather than speaking out loud, render the thought in italics or guillemets (e.g. `<em>Труп</em>, — подумал Саймон` or `«Труп», — подумал Саймон`) rather than an open dialogue dash (`— Труп`), so thoughts are never confused with spoken dialogue.
++    When a character is thinking to themselves rather than speaking out loud, render the thought in ITALICS ONLY — `<em>Труп</em>, — подумал Саймон` — NEVER in guillemets (no `«Труп»`, no `«<em>Труп</em>»`, no `<em>«Труп»</em>`, no `<em>«Труп».</em>`), and never as an open dialogue dash (`— Труп`). Italics ALONE mark an unvoiced thought; guillemets on top of an `<em>` run are a defect. Guillemets stay only where the SOURCE itself puts the phrase in quotes — a line quoted inside the thought, speech recalled from memory, telepathy, or a name being cited — and then exactly where the source has them.
+ *   Do not invent a new punctuation scheme, do not convert one scheme into another, do not add or remove quotation marks.
+ *   **Ellipsis, dashes, capitalization of the first speech word:** copy the source's behavior.
+ 
+@@ -153,6 +153,8 @@ Consult this data for vocabulary consistency.
+ ### [ANCHOR D: TYPOGRAPHY WITHIN TEXT]
+ *   Ellipsis: only the `…` character (never three dots).
+ *   Em dash `—` and en dash `–` follow the source's usage; do not substitute one for the other.
++    Exception: if the source uses `--` (double hyphen) as a dash substitute — whether for speech,
++    interruption, or parenthetical — output `—` (em dash) instead.
+ *   **NO INVENTED HYPHENS — do not weld an English apposition into a hyphenated compound.** `Carrock the treant` → `Древень Каррок` (class first, no hyphen — the form the RU book uses), `Ulmos the slime` → `слизь Ульмос`, `the Minotaur Fiend` → `демон Минотавра`; NEVER «Каррок-древень», «слизь-Ульмос», «Минотавр-демон». Attributes and ranks follow the same rule: a hyphen appears ONLY where the Russian phrase already requires one (`горгулья-демон`, `Иван-царевич`-type established compounds, `-то`/`-либо` particles) — never as a translation of English `X the Y`. The English quality-apposition `N of a N` is the same trap: `my fool of a son` → `глупый сынок` (adjective + noun), NEVER «сынок-глупец»; `that beast of a man` → `этот зверь, а не человек` / `этот звероподобный тип`, NEVER «человек-зверь». Render `N of a N` as a Russian adjective+noun or a rephrase, never as a hyphenated compound.
+ *   No Markdown anywhere in the output.
+ 
+diff --git a/config/hundred_reigns_review_prompt.txt b/config/hundred_reigns_review_prompt.txt
+index 72e0223..f702589 100644
+--- a/config/hundred_reigns_review_prompt.txt
++++ b/config/hundred_reigns_review_prompt.txt
+@@ -160,7 +160,7 @@ A, ...`), перки, титулы, уведомления — держи в н
+   `«…магию на ваших вещах.» In truth, Simon had Duchar cast divination…` —
+   «…магию на ваших вещах». На самом деле Саймон поручил Душару… (НЕ
+   «— На самом деле Саймон поручил…»: это рассказчик, а не реплика);
+-- мысли и цитаты — в «ёлочках», если так в источнике; курсив — как в источнике;
++- мысли — ТОЛЬКО курсив, без «ёлочек»: `<em>Мысль</em>`, НЕ `«Мысль»`, НЕ `«<em>Мысль</em>»`, НЕ `<em>«Мысль»</em>`; ёлочки — только для того, что источник сам взял в кавычки (цитата внутри мысли, чужая реплика по памяти, телепатия, называемый термин), и только если так в источнике; курсив — как в источнике;
+ - разрыв прямой речи мыслями или невысказанным монологом внутри одного <p>:
+   если прямая речь в оригинале прерывается мыслями героя, а затем продолжается
+   («“Speech 1.” Thoughts. “Speech 2.”»), обособлять внутренние мысли курсивом и тире:
