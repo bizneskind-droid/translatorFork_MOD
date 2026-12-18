@@ -393,9 +393,11 @@ class AgyApiHandler(BaseApiHandler):
                     {"event": "user", "message": {"content": content}},
                     ensure_ascii=False,
                 ) + "\n"
-                self.worker.settings_manager.increment_request_count(
-                    self.worker.api_key, self.worker.model_id
-                )
+                settings_manager = getattr(self.worker, "settings_manager", None)
+                if settings_manager is not None:
+                    settings_manager.increment_request_count(
+                        self.worker.api_key, self.worker.model_id
+                    )
                 stdin.write(wire.encode("utf-8"))
                 await stdin.drain()
                 self._debug_record_request(
@@ -411,12 +413,22 @@ class AgyApiHandler(BaseApiHandler):
                 while True:
                     line = await asyncio.wait_for(stdout.readline(), timeout=self.timeout)
                     if not line:
+                        if process.returncode is None:
+                            try:
+                                await asyncio.wait_for(process.wait(), timeout=2.0)
+                            except asyncio.TimeoutError:
+                                pass
                         err = b""
-                        if stderr_task.done():
-                            err = stderr_task.result()
-                        raise NetworkError(
-                            f"agy завершился до result ({label}); exit={process.returncode}; "
-                            f"stderr={err.decode('utf-8', errors='replace')[-1000:]}"
+                        try:
+                            err = await asyncio.wait_for(stderr_task, timeout=2.0)
+                        except (asyncio.TimeoutError, asyncio.CancelledError):
+                            pass
+                        stderr_text = err.decode("utf-8", errors="replace").strip()
+                        stdout_tail = b"".join(event_lines).decode("utf-8", errors="replace").strip()
+                        self._raise_for_cli_error(
+                            process.returncode,
+                            stderr_text or f"agy завершился до result ({label})",
+                            stdout_tail,
                         )
                     event_lines.append(line)
                     try:
@@ -456,7 +468,8 @@ class AgyApiHandler(BaseApiHandler):
                         return response
 
             responses = []
-            await send_turn(setup_prompt + self._NO_TOOLS_ONLY_DIRECTIVE, "setup")
+            if setup_prompt is not None:
+                await send_turn(setup_prompt + self._NO_TOOLS_ONLY_DIRECTIVE, "setup")
             for index, content in enumerate(chapter_prompts, 1):
                 responses.append(await send_turn(
                     content + self._NO_TOOLS_ONLY_DIRECTIVE, f"chapter-{index}"

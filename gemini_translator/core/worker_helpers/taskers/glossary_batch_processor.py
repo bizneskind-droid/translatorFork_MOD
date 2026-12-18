@@ -15,6 +15,11 @@ _STREAM_TURN_PREFIX = (
 )
 
 
+def _turn_payload_bytes(content, handler):
+    directive = getattr(handler, '_NO_TOOLS_ONLY_DIRECTIVE', '') or ''
+    return len(json.dumps(content + directive, ensure_ascii=False).encode('utf-8'))
+
+
 def _build_glossary_stream_turns(user_prompt, chapter_payloads, handler):
     if user_prompt.count(_GLOSSARY_DATA_START) != 1 or user_prompt.count(_GLOSSARY_DATA_END) != 1:
         raise ValidationFailedError('В собранном glossary prompt не найдены уникальные маркеры данных.')
@@ -27,16 +32,21 @@ def _build_glossary_stream_turns(user_prompt, chapter_payloads, handler):
     if expected not in payload:
         raise ValidationFailedError('Собранные главы не найдены внутри glossary data markers.')
 
+    max_turn_bytes = int(getattr(handler, 'glossary_stream_max_turn_bytes', 170 * 1024))
     setup_prompt = user_prompt[:start] + user_prompt[end + len(_GLOSSARY_DATA_END):]
     setup_prompt += (
         "\n\nSTREAM TRANSPORT: This is the shared-prompt setup turn. "
         "The chapter data is intentionally omitted. Wait for the following user turns "
         "containing chapter data and apply the task above to each turn."
     )
+    if _turn_payload_bytes(setup_prompt, handler) > max_turn_bytes:
+        raise ValidationFailedError(
+            f'setup-промпт glossary stream превышает лимит {max_turn_bytes} байт '
+            '(уменьшите контекстный глоссарий или промпт).'
+        )
     marker = '<processing_target>'
     close_marker = '</processing_target>'
 
-    max_turn_bytes = int(getattr(handler, 'glossary_stream_max_turn_bytes', 170 * 1024))
     chapter_prompts = []
     chapter_batches = []
     current_payloads = []
@@ -53,12 +63,12 @@ def _build_glossary_stream_turns(user_prompt, chapter_payloads, handler):
         candidate_payloads = current_payloads + [chapter_text]
         candidate = '\n\n-----\n\n'.join(candidate_payloads)
         candidate_message = f'{_STREAM_TURN_PREFIX}{marker}\n{candidate}\n{close_marker}'
-        if current_payloads and len(candidate_message.encode('utf-8')) > max_turn_bytes:
+        if current_payloads and _turn_payload_bytes(candidate_message, handler) > max_turn_bytes:
             append_batch()
             current_payloads = []
             current_indices = []
             candidate_message = f'{_STREAM_TURN_PREFIX}{marker}\n{chapter_text}\n{close_marker}'
-        if len(candidate_message.encode('utf-8')) > max_turn_bytes:
+        if _turn_payload_bytes(candidate_message, handler) > max_turn_bytes:
             raise ValidationFailedError(
                 f'Одна глава превышает лимит glossary stream {max_turn_bytes} байт.'
             )
@@ -156,9 +166,16 @@ class GlossaryBatchProcessor(BaseTaskProcessor):
                 task_type='glossary_batch_task',
             )
             if use_glossary_stream:
-                setup_prompt, chapter_prompts, chapter_batches = _build_glossary_stream_turns(
-                    user_prompt, chapter_payloads, handler
-                )
+                max_turn_bytes = int(getattr(handler, 'glossary_stream_max_turn_bytes', 170 * 1024))
+                plain_prompt = user_prompt.replace(_GLOSSARY_DATA_START, '').replace(_GLOSSARY_DATA_END, '')
+                if _turn_payload_bytes(plain_prompt, handler) <= max_turn_bytes:
+                    setup_prompt = None
+                    chapter_prompts = [plain_prompt]
+                    chapter_batches = [list(range(len(chapter_payloads)))]
+                else:
+                    setup_prompt, chapter_prompts, chapter_batches = _build_glossary_stream_turns(
+                        user_prompt, chapter_payloads, handler
+                    )
                 with self.worker.debug_operation_context(operation_context):
                     turn_responses = await handler.call_glossary_stream(
                         setup_prompt, chapter_prompts, log_prefix

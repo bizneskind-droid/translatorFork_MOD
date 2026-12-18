@@ -113,11 +113,51 @@ class GlossaryPairs(unittest.TestCase):
         prompt = ('[[[HERMES_GLOSSARY_DATA_START]]]' + 'a' * 100 + '\n\n-----\n\n'
                   + 'b' * 100 + '[[[HERMES_GLOSSARY_DATA_END]]]')
         setup, turns, groups = _build_glossary_stream_turns(
-            prompt, ['a' * 100, 'b' * 100], SimpleNamespace(glossary_stream_max_turn_bytes=300)
+            prompt, ['a' * 100, 'b' * 100], SimpleNamespace(glossary_stream_max_turn_bytes=320)
         )
         self.assertEqual(len(turns), 2)
         self.assertEqual(groups, [[0], [1]])
         self.assertNotIn('[[[HERMES_GLOSSARY_DATA_START]]]', setup)
+
+    def test_glossary_stream_rejects_oversized_setup_prompt(self):
+        prompt = 'x' * 400 + '[[[HERMES_GLOSSARY_DATA_START]]]ch1[[[HERMES_GLOSSARY_DATA_END]]]'
+        with self.assertRaisesRegex(ValidationFailedError, 'setup-промпт'):
+            _build_glossary_stream_turns(
+                prompt, ['ch1'], SimpleNamespace(glossary_stream_max_turn_bytes=300)
+            )
+
+    def test_glossary_stream_skips_setup_turn_when_prompt_fits_single_turn(self):
+        manager = Mock()
+        manager.fetch_and_clean_glossary.return_value = []
+        manager.save_glossary_batch.return_value = dict(total=1, new=1, updated=0)
+        stream_call = AsyncMock(return_value=[json.dumps({'杜克': {'rus': 'Иван Петров'}}, ensure_ascii=False)])
+        handler = SimpleNamespace(
+            supports_glossary_stream=True,
+            glossary_stream_max_turn_bytes=170 * 1024,
+            call_glossary_stream=stream_call,
+        )
+        worker = SimpleNamespace(
+            worker_id='test',
+            task_manager=manager,
+            _post_event=Mock(),
+            prompt_builder=PromptBuilder('', Mock(), False),
+            glossary_generation_prompt=translation_prompt(admission=False),
+            glossary_translation_epub=self.dst,
+            glossary_translation_members=self.plan.members,
+            api_handler_instance=handler,
+            debug_operation_context=lambda ctx: patch('builtins.id', id),
+        )
+        processor = GlossaryBatchProcessor(worker)
+        task = ('test', ('glossary_batch_task', self.src, tuple(self.plan.members), {}))
+        with patch('gemini_translator.api.config.default_glossary_prompt', return_value='{text}'), \
+             patch('gemini_translator.api.config.internal_prompts', return_value={}):
+            result = asyncio.run(processor.execute(task))
+        self.assertTrue(result[1])
+        stream_call.assert_awaited_once()
+        setup_arg, turns_arg, _ = stream_call.await_args.args
+        self.assertIsNone(setup_arg)
+        self.assertEqual(len(turns_arg), 1)
+        self.assertNotIn('[[[HERMES_GLOSSARY_DATA_START]]]', turns_arg[0])
 
     def test_ambiguous_number(self):
         with self.assertRaisesRegex(ValueError, 'Неоднозначный'):
