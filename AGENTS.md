@@ -34,8 +34,8 @@
 
 - `bookpipe` вызывает `uv run --directory ~/projects/translatorFork_MOD python translator_cli.py --compact <cmd> ...` и парсит JSON из `stdout` (код возврата `0` при `payload["ok"]` истинном, иначе `1`).
 - Суффиксы переведённых файлов из `config/api_providers.json`: `_translated_{gemini,dp,openrouter,hf,local,neuro,ar,qoder,gl,hmgl,g61gl,agy,boss,th}.html`.
-- Статусы `review.py` (`results[].status`): `changed`, `unchanged`, `silent_model` (должен доходить до `cli.py`/`bookpipe` для фоллбэка без лишнего ретрая), `empty_reply`, `api_error`, `paragraph_mismatch`, `package_too_large`, `package_split_failed`, `no_translation`, `missing_file`.
-- `harvest-terms` и мерж глоссария возвращают `conflicts[]` и `conflict_count`.
+- Статусы `review.py` (`results[].status`): `changed`, `unchanged`, `silent_model` (`SilentModelError` не ретраится и сразу доходит до `cli.py`/`bookpipe`), `empty_reply`, `api_error`, `paragraph_mismatch`, `package_too_large`, `package_split_failed`, `no_translation`, `missing_file`.
+- `harvest-terms` валидирует `--epub`/`--export-to` и завершает экспорт до удаления `<!--NEW_TERMS [...]-->` из HTML; возвращает `added`, `added_count`, `added_terms`, `terms` (только `accepted`), `rejected_terms`, `conflicts[]` и `conflict_count`.
 - `review --apply` / `regrid --apply` / `realign --apply` перезаписывают файлы на месте с бэкапом в `prereview_backups/` / `regrid_backups/` / `prerealign_backups/`.
 
 ## Окружение и тесты
@@ -50,7 +50,11 @@
   tests/test_realign.py \
   tests/test_glossary_pipeline.py \
   tests/test_epub_json_pipeline.py \
-  tests/test_response_parser_batch.py
+  tests/test_response_parser_batch.py \
+  tests/test_pack_a_fixes.py \
+  tests/test_pack_b_fixes.py \
+  tests/test_pack_c_core.py \
+  tests/test_pack_c_api.py
 
 # Общий прогон (часть интеграционных тестов может требовать внешние файлы/ключи)
 .venv/bin/pytest -q tests/
@@ -59,4 +63,5 @@
 ## Гигиена git и крупных апдейтов
 
 - Все правки коммитить в `main`; не плодить `.bak*`, `local-patches/` и кэши (`nltk_data/`, `pow/`, `graphify-out/` уже в `.gitignore`).
+- **Обновлять этот `AGENTS.md` в том же коммите** при любом изменении архитектуры, карты модулей, CLI/статус-контрактов или набора тестов.
 - Для крупных апдейтов на несколько сессий или затрагивающих `bookpipe` заводи короткий `docs/plans/<задача>.md` (цель / затронутые файлы / чеклист `[x]`/`[ ]`).
