@@ -920,15 +920,19 @@ def review_chapter(*, cn_epub: str, chapter_rel: str, translated_html: str,
     except Exception:
         en_paras = src_paras
 
-    prompt = prompt_template
-    for key, value in (("{glossary}", format_glossary(entries)),
-                       ("{rules}", project_rules or "(дополнительных правил нет)"),
-                       ("{source}", cn_text),
-                       ("{input_paras}", str(src_paras)),
-                       ("{source_paras}", str(en_paras)),
-                       ("{text}", translated_html)):
-        if key in prompt:
-            prompt = prompt.replace(key, value)
+    values = {
+        "{glossary}": format_glossary(entries),
+        "{rules}": project_rules or "(дополнительных правил нет)",
+        "{source}": cn_text,
+        "{input_paras}": str(src_paras),
+        "{source_paras}": str(en_paras),
+        "{text}": translated_html,
+    }
+    prompt = re.sub(
+        r"\{(?:glossary|rules|source|input_paras|source_paras|text)\}",
+        lambda m: values[m.group(0)],
+        prompt_template,
+    )
 
     # Output must fit the whole chapter HTML with headroom; a tight cap
     # truncates the reply and the paragraph guard then rejects a valid review.

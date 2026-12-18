@@ -29,6 +29,7 @@ check ambiguous.
 
 from __future__ import annotations
 
+import html
 import json
 import re
 import zipfile
@@ -37,13 +38,15 @@ from . import review as rv
 
 #: Короче — это обрывок, а не абзац: многоточие, «Шутка», оторванная реплика.
 FRAGMENT_CHARS = 50
+_P_PARTS = re.compile(r"^(\s*<p\b[^>]*>)(.*?)(</p\s*>\s*)$", re.S | re.I)
+_P_SELF = re.compile(r"^(\s*<p\b[^>]*?)\s*/>(\s*)$", re.S | re.I)
 
 
 def _norm_text(html_text: str) -> str:
     """Текст для сверки «не переписал ли модель» — без тегов и пробелов."""
     body = html_text[html_text.find("<body"):] if "<body" in html_text else html_text
-    body = re.sub(r"<h[1-6][^>]*>.*?</h[1-6]>", " ", body, flags=re.S)
-    return re.sub(r"\s+", "", re.sub(r"<[^>]+>", "", body))
+    body = re.sub(r"<h[1-6][^>]*>.*?</h[1-6]>", " ", body, flags=re.S | re.I)
+    return re.sub(r"\s+", "", html.unescape(re.sub(r"<[^>]+>", "", body)))
 
 
 def same_text(before: str, after: str) -> bool:
@@ -87,6 +90,25 @@ def _plain(p_html: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", p_html)).strip()
 
 
+def _split_p_tag(p_html: str) -> tuple[str, str, str] | None:
+    m = _P_PARTS.match(p_html)
+    if m:
+        return m.group(1), m.group(2), m.group(3)
+    m_self = _P_SELF.match(p_html)
+    if m_self:
+        return f"{m_self.group(1)}>", "", f"</p>{m_self.group(2)}"
+    return None
+
+
+def _merge_pair(first_html: str, second_html: str) -> str:
+    a = _split_p_tag(first_html)
+    b = _split_p_tag(second_html)
+    if a is None or b is None:
+        return first_html + second_html
+    body = " ".join(part for part in (a[1].rstrip(), b[1].lstrip()) if part)
+    return f"{a[0]}{body}{a[2]}"
+
+
 def merge_fragments(html_text: str, target: int) -> str:
     """Детерминированно свести число абзацев к `target`, склеивая обрывки.
 
@@ -114,19 +136,27 @@ def merge_fragments(html_text: str, target: int) -> str:
             break
         if not keep[i] or i in merged:
             continue
-        left = i - 1 if i > 0 and keep[i - 1] else None
-        right = i + 1 if i + 1 < len(paras) and keep[i + 1] and (i + 1) not in merged else None
+        left = next((k for k in range(i - 1, -1, -1) if keep[k]), None)
+        right = next((k for k in range(i + 1, len(paras)) if keep[k]), None)
         # Длинный абзац трогаем только в крайнем случае: другого пути к цели нет.
-        if not frag(i) and count - 1 >= target and (frag(left) if left is not None else frag(right) if right is not None else False):
+        defer = (
+            (frag(left) and left not in merged)
+            if left is not None
+            else (frag(right) and right not in merged)
+            if right is not None
+            else False
+        )
+        if not frag(i) and count - 1 >= target and defer:
             continue
         a = left if left is not None else right
         if a is None:
             continue
+        target_html = merged.get(a, paras[a])
         if a > i:                       # обрывок первый: <p>…</p><p>сосед</p>
-            merged[a] = f"{paras[i][:-4]} {paras[a][3:]}"
+            merged[a] = _merge_pair(paras[i], target_html)
             keep[i] = False
         else:                           # сосед первый: <p>сосед</p><p>…</p>
-            merged[a] = f"{paras[a][:-4]} {paras[i][3:]}"
+            merged[a] = _merge_pair(target_html, paras[i])
             keep[i] = False
         count -= 1
 
@@ -182,11 +212,17 @@ def realign_chapter(*, source_epub: str, chapter_rel: str, translated_html: str,
     # они жгут токены, не неся структуры абзацев.
     m = re.search(r'<div id="chapter".*?</div>\s*</body>', src_html, re.S)
     src_body = m.group(0) if m else src_html
-    prompt = prompt_template
-    for key, value in (("{source}", src_body), ("{text}", translated_html),
-                       ("{source_paras}", str(src_paras)),
-                       ("{input_paras}", str(in_paras))):
-        prompt = prompt.replace(key, value)
+    values = {
+        "{source}": src_body,
+        "{text}": translated_html,
+        "{source_paras}": str(src_paras),
+        "{input_paras}": str(in_paras),
+    }
+    prompt = re.sub(
+        r"\{(?:source|text|source_paras|input_paras)\}",
+        lambda m: values[m.group(0)],
+        prompt_template,
+    )
     # --verbose: печатать готовый промпт и ответ модели (для разбора провалов).
     if verbose:
         print("=" * 30 + f" REALIGN PROMPT {chapter_rel} " + "=" * 30)
@@ -218,15 +254,22 @@ def realign_chapter(*, source_epub: str, chapter_rel: str, translated_html: str,
         return {**base, "ok": False, "status": "empty_reply", "reply_head": reply[:200]}
     if not same_text(translated_html, out):
         return {**base, "ok": False, "status": "text_changed", "output_paragraphs": out_paras}
-    if not boundaries_follow_source(out, src_plain):
-        return {**base, "ok": False, "status": "boundaries_off",
-                "output_paragraphs": out_paras}
-    if out_paras != src_paras:
+    if out_paras > src_paras:
         fixed = merge_fragments(out, src_paras)
-        if rv.count_paragraphs(fixed) == src_paras and same_text(translated_html, fixed):
+        fixed_paras = rv.count_paragraphs(fixed)
+        if fixed_paras == src_paras and same_text(translated_html, fixed):
+            if not boundaries_follow_source(fixed, src_plain):
+                return {**base, "ok": False, "status": "boundaries_off",
+                        "output_paragraphs": fixed_paras}
             return {**base, "ok": True, "status": "realigned_after_merge",
                     "output_paragraphs": src_paras, "output": fixed}
         return {**base, "ok": False, "status": "paragraph_mismatch",
+                "output_paragraphs": out_paras}
+    if out_paras != src_paras:
+        return {**base, "ok": False, "status": "paragraph_mismatch",
+                "output_paragraphs": out_paras}
+    if not boundaries_follow_source(out, src_plain):
+        return {**base, "ok": False, "status": "boundaries_off",
                 "output_paragraphs": out_paras}
     return {**base, "ok": True, "status": "realigned",
             "output_paragraphs": out_paras, "output": out}

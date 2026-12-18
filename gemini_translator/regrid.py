@@ -38,11 +38,18 @@
 from __future__ import annotations
 
 import difflib
+import html
 import re
 
-P_SPAN = re.compile(r"<p\b[^>]*>(?:(?!</p>).)*?</p>|<p\b[^>]*/>", re.S)
-_P_PARTS = re.compile(r"^(\s*<p\b[^>]*>)(.*?)(</p>\s*)$", re.S)
+P_SPAN = re.compile(r"<p\b[^>]*>(?:(?!</p>).)*?</p>|<p\b[^>]*/>", re.S | re.I)
+_P_PARTS = re.compile(r"^(\s*<p\b[^>]*>)(.*?)(</p\s*>\s*)$", re.S | re.I)
 _TAG = re.compile(r"<[^>]+>", re.S)
+_TAG_OR_COMMENT = re.compile(r"<!--.*?-->|<[^>]+>", re.S)
+_ENTITY_RE = re.compile(r"&(?:#\d+|#x[0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]+);")
+_VOID_TAGS = frozenset({
+    "area", "base", "br", "col", "embed", "hr", "img",
+    "input", "link", "meta", "param", "source", "track", "wbr",
+})
 
 #: Расхождение позиций в пределах стольких знаков — это та же граница, чуть
 #: поехавшая из-за правки пунктуации рядом с ней.
@@ -58,7 +65,7 @@ MIN_SIMILARITY = 0.90
 
 
 def count_p(html_text: str) -> int:
-    return len(re.findall(r"<p[^>]*>", html_text, re.I))
+    return len(re.findall(r"<p\b[^>]*>", html_text, re.I))
 
 
 def _plain(html_text: str) -> str:
@@ -68,7 +75,8 @@ def _plain(html_text: str) -> str:
     прозы, и разрез/склейка границы не должны выглядеть как потерянный пробел.
     """
     spaced = re.sub(r"</p\s*>", " ", html_text, flags=re.I)
-    return re.sub(r"\s+", " ", _TAG.sub("", spaced)).strip()
+    unescaped = html.unescape(_TAG.sub("", spaced))
+    return re.sub(r"\s+", " ", unescaped).strip()
 
 
 def _spans(html_text: str) -> list[tuple[int, int]]:
@@ -99,6 +107,24 @@ def _plain_map(inner_html: str) -> tuple[str, list[int]]:
             j = inner_html.find(">", i)
             i = n if j == -1 else j + 1
             continue
+        if c == "&":
+            ent_m = _ENTITY_RE.match(inner_html, i)
+            if ent_m:
+                decoded = html.unescape(ent_m.group(0))
+                if decoded != ent_m.group(0):
+                    for ch in decoded:
+                        if ch.isspace():
+                            if run_start is None and chars and chars[-1] != " ":
+                                run_start = i
+                        else:
+                            if run_start is not None:
+                                chars.append(" ")
+                                idx.append(run_start)
+                                run_start = None
+                            chars.append(ch)
+                            idx.append(i)
+                    i = ent_m.end()
+                    continue
         if c.isspace():
             if run_start is None and chars and chars[-1] != " ":
                 run_start = i
@@ -178,6 +204,31 @@ def _at_edge(off: int, text_len: int, edge: int) -> bool:
     return off <= tol or off >= text_len - tol
 
 
+def _advance_tag_stack(slice_html: str, stack: list[tuple[str, str]]) -> list[tuple[str, str]] | None:
+    """Отследить стек незакрытых inline-тегов на фрагменте HTML; None при дисбалансе."""
+    cur = list(stack)
+    for m in _TAG_OR_COMMENT.finditer(slice_html):
+        tok = m.group(0)
+        if tok.startswith(("<!--", "<!", "<?")) or tok.endswith("/>"):
+            continue
+        if tok.startswith("</"):
+            name_m = re.match(r"</\s*([A-Za-z0-9:_-]+)", tok)
+            if not name_m:
+                return None
+            name = name_m.group(1).lower()
+            if not cur or cur[-1][0] != name:
+                return None
+            cur.pop()
+        else:
+            name_m = re.match(r"<\s*([A-Za-z0-9:_-]+)", tok)
+            if not name_m:
+                return None
+            name = name_m.group(1).lower()
+            if name not in _VOID_TAGS:
+                cur.append((name, tok))
+    return cur
+
+
 def _split_paragraph(par_html: str, cuts: list[int]) -> list[str]:
     """Разрезать абзац по позициям в его ТЕКСТЕ (не в HTML)."""
     parts = _parts(par_html)
@@ -192,14 +243,34 @@ def _split_paragraph(par_html: str, cuts: list[int]) -> list[str]:
         return [par_html]
     pieces: list[str] = []
     prev_html = 0
+    stack: list[tuple[str, str]] = []
     for c in cs + [len(text)]:
         html_pos = idx[c] if c < len(text) else len(body)
         chunk = body[prev_html:html_pos].strip()
         if chunk:
+            prefix_tags = list(stack)
+            next_stack = _advance_tag_stack(chunk, stack)
+            if next_stack is None:
+                return [par_html]
+            while prefix_tags:
+                close_m = re.match(
+                    rf"^</\s*{re.escape(prefix_tags[-1][0])}\s*>\s*",
+                    chunk,
+                    re.I,
+                )
+                if not close_m:
+                    break
+                prefix_tags.pop()
+                chunk = chunk[close_m.end():].lstrip()
+            reopen = "".join(tok for _, tok in prefix_tags)
+            close_open = "".join(f"</{name}>" for name, _ in reversed(next_stack))
             opener = open_tag if not pieces else "<p>"
             closer = close_tag if not pieces else "</p>"
-            pieces.append(f"{opener}{chunk}{closer}")
+            pieces.append(f"{opener}{reopen}{chunk}{close_open}{closer}")
+            stack = next_stack
         prev_html = html_pos
+    if stack:
+        return [par_html]
     return pieces or [par_html]
 
 
@@ -226,9 +297,14 @@ def _apply_ops(html_text: str, splits: dict[int, list[int]], merges: set[int]) -
         out.append(html_text[pos:a])        # всё, что стоит до абзаца (заголовок, дивы)
         pos = b
         if i in merges and i + 1 < len(paras):
-            pos = spans[i + 1][1]           # разделитель между парою отбрасываем
-            out.append(_join_two(paras[i], paras[i + 1]))
-            i += 2
+            combined = paras[i]
+            j = i
+            while j in merges and j + 1 < len(paras):
+                j += 1
+                combined = _join_two(combined, paras[j])
+            pos = spans[j][1]               # разделитель между склеенной цепочкой отбрасываем
+            out.append(combined)
+            i = j + 1
             continue
         out.append("\n".join(_split_paragraph(paras[i], splits[i])) if i in splits else paras[i])
         i += 1
@@ -298,6 +374,8 @@ def regrid_to_input(output_html: str, input_html: str, *,
     # 3) Не хватило операций — добираем по самому длинному абзацу (грубо, но
     #    текст не меняется, а число абзацев приводится к цели).
     if need > 0:
+        for p in list(splits):
+            splits[p] = sorted(set(splits[p]))
         have = sum(len(v) for v in splits.values())
         while have < need:
             cands = [(len(out_texts[i]), i) for i in range(len(out_paras))

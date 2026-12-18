@@ -4,6 +4,7 @@ import argparse
 import contextlib
 import datetime
 import fnmatch
+import html as html_lib
 import json
 import os
 import re
@@ -905,18 +906,45 @@ def command_build_epub(args) -> dict:
     }
 
 
+def _source_stem(rel_path: str) -> str:
+    """Strip directory, extension, and _translated_*/_reviewed/_realigned suffixes."""
+    base = os.path.basename(str(rel_path).replace("\\", "/"))
+    stem, _ = os.path.splitext(base)
+    return re.sub(r"_(?:translated|reviewed|realigned)(?:_.*)?$", "", stem, flags=re.I)
+
+
+def _source_rel_stem(rel_path: str) -> str:
+    norm = str(rel_path).replace("\\", "/")
+    dirname = os.path.dirname(norm)
+    stem = _source_stem(norm)
+    return f"{dirname}/{stem}" if dirname else stem
+
+
+def _strip_html_for_term_search(raw_html: str) -> str:
+    """Extract visible text from HTML/XHTML for recurrence counting."""
+    text = re.sub(r"<(?:style|script)\b[^>]*>.*?</(?:style|script)>", " ", raw_html, flags=re.S | re.I)
+    text = re.sub(
+        r"</(?:p|div|h[1-6]|li|tr|blockquote|section|title)\b[^>]*>|<br\b[^>]*/?>",
+        " ",
+        text,
+        flags=re.I,
+    )
+    text = html_lib.unescape(re.sub(r"<[^>]+>", "", text))
+    return re.sub(r"\s+", " ", text)
+
+
 def _chapter_order_key(rel_path: str) -> tuple:
     """Sort chapters the way the book reads: numerically when the file name
     carries a chapter number, alphabetically otherwise."""
     name = os.path.basename(str(rel_path))
-    digits = re.findall(r"\d+", name)
+    digits = re.findall(r"\d+", _source_stem(name))
     if digits:
         return (0, int(digits[-1]), name)
     return (1, 0, name)
 
 
 def _chapter_number(rel_path: str) -> int | None:
-    digits = re.findall(r"\d+", os.path.basename(str(rel_path)))
+    digits = re.findall(r"\d+", _source_stem(rel_path))
     return int(digits[-1]) if digits else None
 
 
@@ -932,7 +960,9 @@ def _count_terms_ahead(epub_path: str, terms: list[str], processed: list[str],
     if not terms:
         return {}
 
-    processed_set = {str(p) for p in processed}
+    processed_set = {str(p).replace("\\", "/") for p in processed}
+    processed_rel_stems = {_source_rel_stem(p) for p in processed_set}
+    processed_flat_stems = {_source_stem(p) for p in processed_set if "/" not in p}
     numbers = [n for n in (_chapter_number(p) for p in processed_set) if n is not None]
     last_processed = max(numbers) if numbers else None
 
@@ -945,7 +975,12 @@ def _count_terms_ahead(epub_path: str, terms: list[str], processed: list[str],
 
         ahead = []
         for name in candidates:
-            if name in processed_set:
+            norm_name = name.replace("\\", "/")
+            if (
+                norm_name in processed_set
+                or _source_rel_stem(norm_name) in processed_rel_stems
+                or _source_stem(norm_name) in processed_flat_stems
+            ):
                 continue
             num = _chapter_number(name)
             if last_processed is not None:
@@ -961,8 +996,9 @@ def _count_terms_ahead(epub_path: str, terms: list[str], processed: list[str],
                 raw = zf.read(name).decode("utf-8", "replace")
             except Exception:
                 continue
+            plain = _strip_html_for_term_search(raw)
             for term in terms:
-                hits = raw.count(term)
+                hits = plain.count(term)
                 if hits:
                     stats[term]["count"] += hits
                     stats[term]["chapters"].append(os.path.basename(name))
@@ -1107,6 +1143,7 @@ def _merge_into_authoritative(path: str, new_terms: list) -> dict:
     return {
         "existing": len(existing),
         "added": len(added),
+        "added_count": len(added),
         "total": len(existing) + len(added),
         "backup": backup,
         "added_terms": added,
@@ -1314,7 +1351,12 @@ def command_glossary(args) -> dict:
         if export_to and accepted:
             payload["export"] = _merge_into_authoritative(_abs_path(export_to), accepted)
         elif export_to:
-            payload["export"] = {"added": 0, "note": "no terms passed the recurrence gate"}
+            payload["export"] = {
+                "added": 0,
+                "added_count": 0,
+                "added_terms": [],
+                "note": "no terms passed the recurrence gate",
+            }
 
         runtime.shutdown()
         return payload
@@ -1574,6 +1616,57 @@ def _add_common_run_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--settings-json", help="JSON file with final settings overrides.")
 
 
+def _cleanup_chapter_artifacts(project_folder: str, ch_stem: str) -> None:
+    """Remove only the current chapter's translated files and translation_map entry.
+
+    Keeps other chapters, glossaries, and backup directories untouched.
+    """
+    if not project_folder or not os.path.isdir(project_folder):
+        return
+    root_abs = os.path.abspath(project_folder)
+    map_path = os.path.join(project_folder, "translation_map.json")
+    if os.path.isfile(map_path):
+        try:
+            with open(map_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, json.JSONDecodeError):
+            data = None
+        if isinstance(data, dict):
+            removed_any = False
+            for key in list(data.keys()):
+                key_stem = os.path.splitext(os.path.basename(str(key).replace("\\", "/")))[0]
+                if key_stem != ch_stem:
+                    continue
+                versions = data.pop(key)
+                removed_any = True
+                if isinstance(versions, dict):
+                    for rel_path in versions.values():
+                        if not isinstance(rel_path, str) or not rel_path.strip():
+                            continue
+                        target = os.path.abspath(os.path.join(root_abs, rel_path))
+                        try:
+                            if os.path.commonpath([root_abs, target]) == root_abs and os.path.isfile(target):
+                                os.remove(target)
+                        except OSError:
+                            pass
+            if removed_any:
+                try:
+                    with open(map_path, "w", encoding="utf-8") as fh:
+                        json.dump(data, fh, ensure_ascii=False, indent=2, sort_keys=True)
+                except OSError:
+                    pass
+
+    prefix = f"{ch_stem}_translated_"
+    for dirpath, dirnames, filenames in os.walk(project_folder):
+        dirnames[:] = [d for d in dirnames if not d.endswith("_backups")]
+        for fname in filenames:
+            if fname.startswith(prefix):
+                try:
+                    os.remove(os.path.join(dirpath, fname))
+                except OSError:
+                    pass
+
+
 def command_pipeline(args) -> dict:
     """Run automated end-to-end chapter pipeline (translate -> review -> polish -> verify -> insert/publish)."""
     import glob
@@ -1759,7 +1852,7 @@ def command_pipeline(args) -> dict:
                     chain_errors.append(f"{prov}/{mdl}: PLAN rc={rc_plan}")
                     continue
             else:
-                shutil.rmtree(project_folder, ignore_errors=True)
+                _cleanup_chapter_artifacts(project_folder, ch_stem)
                 os.makedirs(project_folder, exist_ok=True)
                 _plan_cmd, _trans_cmd = _mk_cmds(prov, mdl)
                 run_sub_cmd(_plan_cmd, f"/tmp/hr{ch_num}-plan-fb.log")
@@ -1806,13 +1899,20 @@ def command_pipeline(args) -> dict:
                     h_data = json.loads(m_json.group(1))
                     terms = h_data.get("terms", [])
                     export = h_data.get("export") or {}
-                    added_count = export.get("added_count", 0)
+                    raw_added = export.get("added")
+                    added_count = export.get("added_count")
+                    if added_count is None:
+                        added_count = len(raw_added) if isinstance(raw_added, list) else int(raw_added or 0)
+                    added_terms = export.get("added_terms")
+                    if added_terms is None:
+                        added_terms = raw_added if isinstance(raw_added, list) else []
+                    added_originals = {a.get("original") for a in added_terms if isinstance(a, dict)}
                     for c in h_data.get("conflicts") or []:
                         print(f"  [HARVEST] КОНФЛИКТ {c['original']}: оставлено '{c['kept']['rus']}' "
                               f"({c['kept']['role']}), отброшено '{c['dropped']['rus']}' ({c['dropped']['role']}) — сверить вручную")
                     print(f"  [HARVEST] Предложено терминов: {len(terms)}, добавлено в глоссарий: {added_count}")
                     for t in terms:
-                        status = "ДОБАВЛЕН" if any(a.get("original") == t.get("original") for a in export.get("added", [])) else "уже был"
+                        status = "ДОБАВЛЕН" if t.get("original") in added_originals else "уже был"
                         print(f"    * {t.get('original')} -> {t.get('rus')} ({t.get('note')}) [{status}]")
             except Exception as e:
                 print(f"  [HARVEST] Ошибка вывода отчёта: {e}")
@@ -2104,6 +2204,16 @@ def build_parser() -> argparse.ArgumentParser:
         epub_path = _abs_path(args.epub)
         if not os.path.isdir(project_folder):
             raise CliError(f"Project folder not found: {project_folder}")
+        if not os.path.isfile(epub_path):
+            raise CliError(f"EPUB file not found: {epub_path}")
+        if not zipfile.is_zipfile(epub_path):
+            raise CliError(f"Invalid EPUB file: {epub_path}")
+        export_to = getattr(args, "export_to", None)
+        export_path = _abs_path(export_to) if export_to else None
+        if export_path:
+            existing_export = _load_json_file(export_path, default=[])
+            if not isinstance(existing_export, (list, dict)):
+                raise CliError(f"Authoritative glossary must be a JSON list or object: {export_path}")
 
         # Хвостов в файле может быть несколько: переводчик пишет свой после
         # </html>, ревью дописывает второй. Ищем ВСЕ и срезаем все, иначе
@@ -2114,6 +2224,7 @@ def build_parser() -> argparse.ArgumentParser:
         scan_root = project_folder
         harvested: dict[str, list] = {}
         cleaned_files: list[str] = []
+        pending_cleanups: list[tuple[str, str, str]] = []
         parse_errors: list[dict] = []
 
         for dirpath, _dirnames, filenames in os.walk(scan_root):
@@ -2152,14 +2263,13 @@ def build_parser() -> argparse.ArgumentParser:
                                 "note": str(t.get("note") or "").strip(),
                                 "role": "review" if "_reviewed" in fname else "translator",
                             })
-                # Вырезаем ВСЕ хвосты (включая битые) — иначе они уедут в EPUB.
+                # Готовим вырезание ВСЕХ хвостов (включая битые), но на диск
+                # пишем только ПОСЛЕ успешного _count_terms_ahead и экспорта.
                 cleaned = content
                 for m in reversed(matches):
                     cleaned = cleaned[: m.start()] + cleaned[m.end():]
                 cleaned = cleaned.rstrip() + "\n"
-                with open(fpath, "w", encoding="utf-8") as fh:
-                    fh.write(cleaned)
-                cleaned_files.append(rel)
+                pending_cleanups.append((fpath, rel, cleaned))
                 if bad and not chapter_terms:
                     continue
                 if chapter_terms:
@@ -2211,12 +2321,21 @@ def build_parser() -> argparse.ArgumentParser:
                 term["ahead_chapters"] = stat.get("chapters", [])[:8]
                 (accepted if hits >= min_ahead else rejected).append(term)
 
-        export_to = getattr(args, "export_to", None)
         export_result = None
-        if export_to and accepted:
-            export_result = _merge_into_authoritative(_abs_path(export_to), accepted)
-        elif export_to:
-            export_result = {"added": 0, "note": "no terms passed the recurrence gate"}
+        if export_path and accepted:
+            export_result = _merge_into_authoritative(export_path, accepted)
+        elif export_path:
+            export_result = {
+                "added": 0,
+                "added_count": 0,
+                "added_terms": [],
+                "note": "no terms passed the recurrence gate",
+            }
+
+        for fpath, rel, cleaned in pending_cleanups:
+            with open(fpath, "w", encoding="utf-8") as fh:
+                fh.write(cleaned)
+            cleaned_files.append(rel)
 
         return {
             "ok": not parse_errors,
@@ -2226,7 +2345,7 @@ def build_parser() -> argparse.ArgumentParser:
             "files_with_terms": len(harvested),
             "cleaned_files": cleaned_files,
             "new_terms": len(flat),
-            "terms": flat,
+            "terms": accepted,
             "conflicts": conflicts,
             "min_ahead": min_ahead,
             "scanned_ahead": (next(iter(ahead_stats.values()), {})
