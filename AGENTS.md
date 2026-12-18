@@ -40,19 +40,20 @@
 
 ## Окружение и тесты
 
-`pytest` в `.venv` и системе **не установлен** — запускать через `.venv/bin/python -m unittest`:
+В `.venv` установлен `pytest` (Python 3.11):
 
 ```bash
-# Быстрый прогон ключевых CLI/пайплайн-тестов без API (~0.3s)
-.venv/bin/python -m unittest \
+# Быстрый прогон ключевых CLI/пайплайн-тестов без API
+.venv/bin/pytest -q \
+  tests/test_regrid.py \
   tests/test_glossary_pairs.py \
   tests/test_realign.py \
   tests/test_glossary_pipeline.py \
   tests/test_epub_json_pipeline.py \
-  tests/test_response_parser_batch.py -v
+  tests/test_response_parser_batch.py
 
-# Общий discovery (часть старых тестов требует pytest, напр. test_regrid.py)
-.venv/bin/python -m unittest discover -s tests -p "test_*.py"
+# Общий прогон (часть интеграционных тестов может требовать внешние файлы/ключи)
+.venv/bin/pytest -q tests/
 ```
 
 ## Гигиена git и крупных апдейтов

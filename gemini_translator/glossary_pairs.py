@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 import re
 from zipfile import ZipFile
@@ -18,14 +19,15 @@ _RU_WORD_RE = re.compile(r'[А-Яа-яЁё]+(?:[-ʼ’\'][А-Яа-яЁё]+)*')
 _MORPH = None
 
 
-def _russian_lemmas(text: str) -> list[str]:
+@lru_cache(maxsize=256)
+def _russian_lemmas(text: str) -> tuple[str, ...]:
     """Return Russian word lemmas while keeping the original word order."""
     global _MORPH
     words = _RU_WORD_RE.findall(text or '')
     if not words:
-        return []
+        return ()
     if pymorphy3 is None:
-        return [word.lower().replace('ё', 'е') for word in words]
+        return tuple(word.lower().replace('ё', 'е') for word in words)
     if _MORPH is None:
         _MORPH = pymorphy3.MorphAnalyzer(lang='ru')
     result = []
@@ -35,7 +37,7 @@ def _russian_lemmas(text: str) -> list[str]:
             result.append(parsed.normal_form.lower().replace('ё', 'е'))
         except Exception:
             result.append(word.lower().replace('ё', 'е'))
-    return result
+    return tuple(result)
 
 
 def _contains_russian_form(text: str, candidate: str) -> bool:
@@ -49,10 +51,11 @@ def _contains_russian_form(text: str, candidate: str) -> bool:
             _MORPH = pymorphy3.MorphAnalyzer(lang='ru')
         try:
             first_word_parses = _MORPH.parse(words[0])
-            case_parses = [p for p in first_word_parses if getattr(p.tag, 'case', None)]
-            # If the leading word is morphologically known and has case forms,
-            # require a nominative reading. Unknown/indeclinable proper names
-            # remain eligible; lexical evidence is still checked below.
+            case_parses = [p for p in first_word_parses
+                           if getattr(p, 'is_known', True) and getattr(p.tag, 'case', None)]
+            # If the leading word is in the dictionary and has case forms,
+            # require a nominative reading. Unknown/fantasy proper names
+            # (is_known=False) remain eligible; lexical evidence is still checked below.
             if case_parses and not any(p.tag.case == 'nomn' for p in case_parses):
                 return False
         except Exception:

@@ -55,7 +55,12 @@ class GlossaryPairs(unittest.TestCase):
     def test_canonical_form_matches_inflected_translation(self):
         pair = ChapterPair(9, 'Dragonsea', 'у Драконьего моря')
         self.assertTrue(pair.contains('Dragonsea', 'Драконье море'))
+        self.assertFalse(pair.contains('Dragonsea', 'Драконьего моря'))
         self.assertFalse(pair.contains('Dragonsea', 'Красное море'))
+
+    def test_unknown_fantasy_name_not_rejected_by_case_heuristic(self):
+        pair = ChapterPair(10, 'Сюэчжи', 'Мастер Сюэчжи вошёл в зал.')
+        self.assertTrue(pair.contains('Сюэчжи', 'Сюэчжи'))
 
     def test_paired_prompt_omits_legacy_mode_instruction(self):
         manager = Mock()
