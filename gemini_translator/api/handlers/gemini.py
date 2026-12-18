@@ -1,5 +1,6 @@
 import aiohttp
 import asyncio
+import codecs
 import json
 import traceback
 import re
@@ -156,56 +157,79 @@ class GeminiApiHandler(BaseApiHandler):
                     collected_text = ""
                     final_finish_reason = None
                     buffer = ""
-                    decoder = json.JSONDecoder()
+                    json_decoder = json.JSONDecoder()
+                    utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
                     debug_stream_chunks = [] if (self._has_debug_trace() or debug) else None
                      
                     if debug:
                         debug_stream_chunks = [] # Буфер для сырого дампа
 
+                    def _process_stream_text(chunk_str):
+                        nonlocal collected_text, final_finish_reason, buffer
+                        if debug_stream_chunks is not None:
+                            debug_stream_chunks.append(chunk_str) # Собираем сырой дамп
+                        
+                        buffer += chunk_str
+                        
+                        if buffer.strip().startswith('['):
+                            buffer = buffer.strip()[1:]
+                        while buffer:
+                            buffer = buffer.lstrip()
+                            if buffer.startswith(','):
+                                buffer = buffer[1:].lstrip()
+                            if buffer.startswith(']'):
+                                buffer = ""
+                                break
+                            
+                            try:
+                                chunk_data, end_index = json_decoder.raw_decode(buffer)
+                                buffer = buffer[end_index:]
+                                
+                                # --- 1. ПРОВЕРКА НА ОШИБКУ ВНУТРИ СТРИМА (FIX) ---
+                                if 'error' in chunk_data:
+                                    error_msg = chunk_data['error'].get('message', 'Unknown Stream Error')
+                                    error_status = chunk_data['error'].get('status', 'API_ERROR')
+                                    # Мы прерываемся, но СОХРАНЯЕМ накопленный текст (collected_text)
+                                    raise PartialGenerationError(
+                                        f"Gemini Stream Error: {error_msg}", 
+                                        partial_text=collected_text, 
+                                        reason=error_status # Теперь причиной будет "INTERNAL" или код ошибки
+                                    )
+
+                                # --- 2. Стандартная обработка ---
+                                if chunk_data.get('promptFeedback', {}).get('blockReason'):
+                                    raise ContentFilterError(f"Блокировка на уровне промпта: {chunk_data['promptFeedback']['blockReason']}")
+
+                                if 'candidates' in chunk_data and chunk_data['candidates']:
+                                    candidate = chunk_data['candidates'][0]
+                                    for part in candidate.get('content', {}).get('parts', []):
+                                        if part.get("thought"):
+                                            continue
+                                        collected_text += part.get('text', '')
+                                    
+                                    if candidate.get('finishReason'):
+                                        final_finish_reason = candidate.get('finishReason')
+
+                            except json.JSONDecodeError:
+                                break
+
                     try:
                         async for chunk_bytes in response.content.iter_any():
-                            chunk_str = chunk_bytes.decode('utf-8')
-                            if debug_stream_chunks is not None:
-                                debug_stream_chunks.append(chunk_str) # Собираем сырой дамп
-                            
-                            buffer += chunk_str
-                            
-                            if buffer.strip().startswith('['): buffer = buffer.strip()[1:]
-                            while buffer:
-                                buffer = buffer.lstrip()
-                                if buffer.startswith(','): buffer = buffer[1:].lstrip()
-                                if buffer.startswith(']'): buffer = ""; break
-                                
-                                try:
-                                    chunk_data, end_index = decoder.raw_decode(buffer)
-                                    buffer = buffer[end_index:]
-                                    
-                                    # --- 1. ПРОВЕРКА НА ОШИБКУ ВНУТРИ СТРИМА (FIX) ---
-                                    if 'error' in chunk_data:
-                                        error_msg = chunk_data['error'].get('message', 'Unknown Stream Error')
-                                        error_status = chunk_data['error'].get('status', 'API_ERROR')
-                                        # Мы прерываемся, но СОХРАНЯЕМ накопленный текст (collected_text)
-                                        raise PartialGenerationError(
-                                            f"Gemini Stream Error: {error_msg}", 
-                                            partial_text=collected_text, 
-                                            reason=error_status # Теперь причиной будет "INTERNAL" или код ошибки
-                                        )
-
-                                    # --- 2. Стандартная обработка ---
-                                    if chunk_data.get('promptFeedback', {}).get('blockReason'):
-                                        raise ContentFilterError(f"Блокировка на уровне промпта: {chunk_data['promptFeedback']['blockReason']}")
-
-                                    if 'candidates' in chunk_data and chunk_data['candidates']:
-                                        candidate = chunk_data['candidates'][0]
-                                        for part in candidate.get('content', {}).get('parts', []):
-                                            collected_text += part.get('text', '')
-                                        
-                                        if candidate.get('finishReason'):
-                                            final_finish_reason = candidate.get('finishReason')
-
-                                except json.JSONDecodeError:
-                                    break
-                                    
+                            chunk_str = utf8_decoder.decode(chunk_bytes, final=False)
+                            _process_stream_text(chunk_str)
+                        tail_str = utf8_decoder.decode(b"", final=True)
+                        if tail_str:
+                            _process_stream_text(tail_str)
+                    except (PartialGenerationError, ContentFilterError, asyncio.CancelledError):
+                        raise
+                    except Exception as stream_e:
+                        if collected_text:
+                            raise PartialGenerationError(
+                                f"Обрыв стрима Gemini: {stream_e}",
+                                partial_text=collected_text,
+                                reason="NETWORK_ERROR",
+                            ) from stream_e
+                        raise
                     finally: # Гарантируем вывод дампа даже при ошибке
                         if debug_stream_chunks is not None:
                             self._debug_record_response(
@@ -253,7 +277,11 @@ class GeminiApiHandler(BaseApiHandler):
                     if 'candidates' in response_data and response_data['candidates']:
                         candidate = response_data['candidates'][0]
                         finish_reason = candidate.get('finishReason')
-                        text_content = ''.join(part.get('text', '') for part in candidate.get('content', {}).get('parts', []))
+                        text_content = ''.join(
+                            part.get('text', '')
+                            for part in candidate.get('content', {}).get('parts', [])
+                            if not part.get("thought")
+                        )
 
                         if finish_reason == "STOP": return text_content
                         if text_content:

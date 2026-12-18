@@ -135,12 +135,26 @@ class OpenRouterApiHandler(BaseApiHandler):
                                 json_str = line_str[6:]
                                 try:
                                     chunk = json.loads(json_str)
+                                    err = chunk.get("error") if isinstance(chunk, dict) else None
+                                    if err:
+                                        err_msg = err.get("message") if isinstance(err, dict) else str(err)
+                                        if not err_msg:
+                                            err_msg = str(err)
+                                        if collected_text:
+                                            raise PartialGenerationError(
+                                                f"Ошибка внутри SSE-стрима: {err_msg}",
+                                                partial_text=collected_text,
+                                                reason="API_ERROR",
+                                            )
+                                        raise NetworkError(f"Ошибка внутри SSE-стрима: {err_msg}")
                                     if 'choices' in chunk and chunk['choices']:
                                         delta = chunk['choices'][0].get('delta', {})
                                         content_part = delta.get('content', '')
                                         if content_part: collected_text += content_part
                                         if f_reason := chunk['choices'][0].get('finish_reason'): finish_reason = f_reason
                                 except json.JSONDecodeError: continue
+                    except (PartialGenerationError, NetworkError):
+                        raise
                     except Exception as stream_e:
                         if collected_text: raise PartialGenerationError(f"Обрыв стрима: {stream_e}", partial_text=collected_text, reason="NETWORK_ERROR")
                         raise stream_e
@@ -152,6 +166,8 @@ class OpenRouterApiHandler(BaseApiHandler):
                             extra={"mode": "stream", "http_status": response.status},
                         )
 
+                    if not collected_text.strip():
+                        raise ValidationFailedError(f"Пустой ответ стрима (finish_reason={finish_reason}).")
                     if finish_reason == "length" and not allow_incomplete:
                         raise PartialGenerationError("Превышен лимит токенов", partial_text=collected_text, reason="LENGTH")
                     return collected_text
@@ -163,7 +179,15 @@ class OpenRouterApiHandler(BaseApiHandler):
                         extra={"mode": "full", "http_status": response.status},
                     )
                     if 'choices' in result and result['choices']:
-                        return result['choices'][0]['message']['content']
+                        choice = result['choices'][0]
+                        content = choice['message'].get('content') or ''
+                        if choice.get('finish_reason') == "length" and not allow_incomplete:
+                            raise PartialGenerationError(
+                                "Превышен лимит токенов",
+                                partial_text=content,
+                                reason="LENGTH",
+                            )
+                        return content
                     raise Exception(f"Пустой ответ: {result}")
 
         except asyncio.TimeoutError:

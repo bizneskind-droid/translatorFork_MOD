@@ -500,11 +500,17 @@ class TranslationEngine(QObject):
                 # Мы здесь только потому, что on_event уже проверил наличие замены.
                 # Просто выполняем приказ: ставим ключ на паузу.
                 delay_seconds = getattr(original_exception, 'delay_seconds', 60)
+                try:
+                    delay_ms = max(1000, int(float(delay_seconds or 60) * 1000))
+                except (TypeError, ValueError):
+                    delay_ms = 60000
                 self.api_key_manager.pause_key(worker_key)
                 self._post_event('log_message', {'message': f"[MANAGER] ⏸️ Ключ …{worker_key[-4:]} на принудительной паузе на {delay_seconds} сек.{reason_text}"})
                 
-                QtCore.QTimer.singleShot(delay_seconds * 1000, 
-                                         lambda key=worker_id: self._resume_and_relaunch(worker_key))
+                QtCore.QTimer.singleShot(
+                    delay_ms,
+                    lambda key=worker_key, sid=worker_session: self._resume_and_relaunch(key, scheduled_session_id=sid),
+                )
 
         
         self.shutting_down_workers.add(worker_id)
@@ -524,12 +530,14 @@ class TranslationEngine(QObject):
             self._post_event('worker_rotated', {'old_worker_id': worker_id})
         self._check_if_session_finished()
     
-    def _resume_and_relaunch(self, key_to_resume):
+    def _resume_and_relaunch(self, key_to_resume, scheduled_session_id=None):
         """
         Снимает ключ с паузы и немедленно пытается запустить для него воркера,
         если есть свободные слоты.
         """
         if self.is_cancelled or not self.session_id:
+            return
+        if scheduled_session_id is not None and scheduled_session_id != self.session_id:
             return
 
         self._post_event('log_message', {'message': f"[MANAGER] ⏰ Пауза для ключа …{key_to_resume[-4:]} истекла. Ключ возвращен в работу."})
@@ -716,6 +724,12 @@ class TranslationEngine(QObject):
         self._stop_timers()
         
         self._terminate_all_workers()
+        if self.chunk_assembler is not None:
+            try:
+                self.chunk_assembler.cleanup()
+            except Exception:
+                pass
+            self.chunk_assembler = None
         
         self._end_session_event(reason, self.session_id)
         if not self.summary_shown_for_session:
@@ -1097,3 +1111,9 @@ class TranslationEngine(QObject):
 
         self.is_cancelled = True # Финальный флаг для всех
         self._terminate_all_workers()
+        if self.chunk_assembler is not None:
+            try:
+                self.chunk_assembler.cleanup()
+            except Exception:
+                pass
+            self.chunk_assembler = None

@@ -118,8 +118,13 @@ class WorkAsciiChatGptApiHandler(BaseApiHandler):
     ):
         system_instruction = (self.worker.prompt_builder.system_instruction or "").strip() or None
 
+        slot_acquired = False
+        slot_released = False
+        slot_success = False
+
         try:
             await self._acquire_bridge_request_slot()
+            slot_acquired = True
             await self._ensure_bridge_ready()
             command_payload = {
                 "type": "translate",
@@ -148,25 +153,24 @@ class WorkAsciiChatGptApiHandler(BaseApiHandler):
                     int(self.worker.provider_config.get("base_timeout", self.timeout_sec + 120)),
                 ),
             )
+
+            if response.get("ok"):
+                self._debug_record_response(response, status="ok", extra={"mode": "bridge"})
+                translated_text = str(response.get("text", "") or "")
+                if translated_text.strip():
+                    slot_success = True
+                    return translated_text
+                raise NetworkError("ChatGPT Web returned an empty response.", delay_seconds=20)
+
+            self._debug_record_response(response, status=str(response.get("code") or "error"), extra={"mode": "bridge"})
+            self._raise_bridge_error(response)
         except asyncio.CancelledError:
             await self._terminate_bridge()
             raise
-        except Exception:
-            await self._release_bridge_request_slot(success=False)
-            raise
-
-        if response.get("ok"):
-            self._debug_record_response(response, status="ok", extra={"mode": "bridge"})
-            translated_text = str(response.get("text", "") or "")
-            if translated_text.strip():
-                await self._release_bridge_request_slot(success=True)
-                return translated_text
-            await self._release_bridge_request_slot(success=False)
-            raise NetworkError("ChatGPT Web returned an empty response.", delay_seconds=20)
-
-        self._debug_record_response(response, status=str(response.get("code") or "error"), extra={"mode": "bridge"})
-        await self._release_bridge_request_slot(success=False)
-        self._raise_bridge_error(response)
+        finally:
+            if slot_acquired and not slot_released:
+                slot_released = True
+                await self._release_bridge_request_slot(success=slot_success)
 
     async def _acquire_bridge_request_slot(self):
         while True:

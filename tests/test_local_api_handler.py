@@ -97,17 +97,16 @@ class LocalApiHandlerTests(unittest.TestCase):
         self.assertEqual(result, "ok")
         self.assertNotIn("temperature", captured_payloads[0])
 
-    def test_length_finish_reason_raises_partial_with_limit_source(self):
+    def test_length_finish_reason_returns_content_with_warning_when_allow_incomplete(self):
         handler, worker = self._make_handler()
 
         def fake_post(url, headers=None, json=None, proxies=None, timeout=None):
             return _DummyResponse(finish_reason="length", content='{"broken":')
 
         with patch("gemini_translator.api.handlers.local.requests.post", side_effect=fake_post):
-            with self.assertRaises(PartialGenerationError) as caught:
-                handler.call_api("prompt", "log", allow_incomplete=True)
+            result = handler.call_api("prompt", "log", allow_incomplete=True)
 
-        self.assertEqual(caught.exception.partial_text, '{"broken":')
+        self.assertEqual(result, '{"broken":')
         self.assertTrue(
             any(
                 "client max_tokens was not set" in payload.get("message", "")
@@ -115,6 +114,19 @@ class LocalApiHandlerTests(unittest.TestCase):
                 if event == "log_message"
             )
         )
+
+    def test_length_finish_reason_raises_partial_when_not_allow_incomplete(self):
+        handler, _worker = self._make_handler()
+
+        def fake_post(url, headers=None, json=None, proxies=None, timeout=None):
+            return _DummyResponse(finish_reason="length", content='{"broken":')
+
+        with patch("gemini_translator.api.handlers.local.requests.post", side_effect=fake_post):
+            with self.assertRaises(PartialGenerationError) as caught:
+                handler.call_api("prompt", "log", allow_incomplete=False)
+
+        self.assertEqual(caught.exception.partial_text, '{"broken":')
+        self.assertEqual(caught.exception.reason, "LENGTH")
 
 
 if __name__ == "__main__":

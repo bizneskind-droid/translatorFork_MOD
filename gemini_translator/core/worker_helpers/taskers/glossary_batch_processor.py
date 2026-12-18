@@ -180,6 +180,10 @@ class GlossaryBatchProcessor(BaseTaskProcessor):
                     turn_responses = await handler.call_glossary_stream(
                         setup_prompt, chapter_prompts, log_prefix
                     )
+                if len(turn_responses) != len(chapter_batches):
+                    raise ValidationFailedError(
+                        f'agy glossary stream вернул {len(turn_responses)} ответов вместо {len(chapter_batches)}.'
+                    )
                 merged_response = {}
                 for turn_index, turn_response in enumerate(turn_responses):
                     turn_json = clean_html_content(turn_response)
@@ -293,7 +297,7 @@ class GlossaryBatchProcessor(BaseTaskProcessor):
                 }
                 found_terms_dict = text_validator.filter_glossary_for_text(
                     full_glossary=ai_glossary_as_dict,
-                    text=user_prompt,
+                    text=full_text_for_api,
                     fuzzy_threshold=99,
                     use_jieba_for_glossary_search=self.worker.context_manager.use_jieba_for_glossary,
                     find_embedded_subterms=True
@@ -312,10 +316,15 @@ class GlossaryBatchProcessor(BaseTaskProcessor):
             merge_mode = settings_for_prompt.get('glossary_merge_mode', 'supplement')
             num_updated_override = None
             if truly_validated_glossary_list and new_terms_limit and new_terms_limit > 0:
-                existing_originals_set = {term.get('original') for term in full_context_glossary if term.get('original')}
+                existing_originals_set = {
+                    str(term.get('original')).strip().lower()
+                    for term in full_context_glossary
+                    if term.get('original') and str(term.get('original')).strip()
+                }
                 updated_terms, new_terms = [], []
                 for term in truly_validated_glossary_list:
-                    if term.get('original') in existing_originals_set:
+                    normalized_original = str(term.get('original') or '').strip().lower()
+                    if normalized_original in existing_originals_set:
                         updated_terms.append(term)
                     else:
                         new_terms.append(term)

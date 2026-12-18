@@ -387,6 +387,11 @@ class UniversalWorker(QObject):
                 loop.close()
             
             self.cancel()
+            try:
+                if getattr(self, 'task_manager', None) and getattr(self, 'worker_id', None):
+                    self.task_manager.rescue_task_by_worker_id(self.worker_id)
+            except Exception:
+                pass
 
             print(f"[WORKER LIFECYCLE] Поток {threading.get_native_id()} ЗАВЕРШИЛ РАБОТУ для воркера …{self.worker_id[-4:]}.")
 
@@ -469,6 +474,10 @@ class UniversalWorker(QObject):
         
         # --- ШАГ 5 (опционально): Дожидаемся оставшихся задач при graceful shutdown ---
         if active_tasks:
+            if self.is_cancelled:
+                for t in active_tasks:
+                    if not t.done():
+                        t.cancel()
             # Используем asyncio.gather для сбора всех результатов и исключений.
             results = await asyncio.gather(*active_tasks, return_exceptions=True)
             for result in results:
@@ -744,8 +753,3 @@ class UniversalWorker(QObject):
         
         # Устанавливаем флаг, который проверяется в основном асинхронном цикле
         self.is_cancelled = True
-        
-        try:
-            self.task_manager.rescue_task_by_worker_id(self.worker_id)
-        except:
-            pass

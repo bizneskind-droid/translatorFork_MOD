@@ -114,14 +114,9 @@ Any earlier instruction about raw HTML or chapter boundary markers is overridden
                 break
         if not first_current:
             return None
-        # Старт цепочки — только самая первая глава всей цепочки
-        # (sequential_chain_starts[0]), а не «начало этой пачки»: пачка может
-        # начинаться с середины, и опору у неё забирать нельзя.
-        chain_start = ""
-        for path in self.sequential_chain_starts:
-            chain_start = path
-            break
-        if first_current == chain_start:
+        # Старт любой объявленной цепочки не имеет предыдущей опоры;
+        # проверяем принадлежность множеству (а не произвольный элемент set).
+        if first_current in self.sequential_chain_starts:
             return None
 
         normalized_order = [

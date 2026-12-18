@@ -35,6 +35,20 @@ class ChunkAssembler(QObject):
         self._assembly_timer.setInterval(350)
         self._assembly_timer.timeout.connect(self._run_scheduled_assembly_check)
 
+    def cleanup(self):
+        if hasattr(self, '_assembly_timer') and self._assembly_timer is not None:
+            try:
+                self._assembly_timer.stop()
+            except RuntimeError:
+                pass
+        if hasattr(self, 'bus') and self.bus is not None:
+            try:
+                self.bus.event_posted.disconnect(self.on_event)
+            except (TypeError, RuntimeError):
+                pass
+        if hasattr(self, '_pending_chapter_paths'):
+            self._pending_chapter_paths.clear()
+
 
     @pyqtSlot(dict)
     def on_event(self, event: dict):
@@ -291,7 +305,7 @@ class ChunkAssembler(QObject):
             if filtered_chapter_paths:
                 like_clause = " OR ".join("payload LIKE ?" for _ in filtered_chapter_paths)
                 query += f" AND ({like_clause})"
-                params = [f'%"{path}"%' for path in filtered_chapter_paths]
+                params = [f'%{json.dumps(path)}%' for path in filtered_chapter_paths]
             cursor = conn.execute(query, params)
             completed_chunks = cursor.fetchall()
         

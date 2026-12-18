@@ -581,7 +581,8 @@ class ChapterQueueManager(QObject):
             return (uuid.UUID(target_task_id_str), payload)
 
     def task_done(self, worker_id: str, task_info: tuple, success_payload=None):
-        info = self.update_task(task_info[0], worker_id=worker_id, new_status='completed')
+        conditions = {'current_worker_id': worker_id} if (worker_id and worker_id != "UI_ACTION") else {}
+        info = self.update_task(task_info[0], worker_id=worker_id, new_status='completed', **conditions)
         if info:
             display_name = self._get_task_display_name(info[1])
             log_payload = {'message': f"[TASK] ✅ Задача '{display_name}' выполнена."}
@@ -604,23 +605,35 @@ class ChapterQueueManager(QObject):
 
         task_id_str = str(task_info[0])
         success = False
+        stale_worker = False
         try:
+            conditions = {'current_worker_id': worker_id} if (worker_id and worker_id != "UI_ACTION") else {}
             with self._get_write_conn() as conn:
                 # 1. Вызываем update_task в "небезопасном" режиме, передавая ему наше соединение.
-                self.update_task(task_info[0], worker_id=worker_id, new_status='completed', unsafe_mode=conn)
-                
-                # 2. Выполняем вторую операцию в той же транзакции.
-                conn.execute(
-                    "INSERT OR REPLACE INTO chunk_results (task_id, translated_content, provider_id) VALUES (?, ?, ?)",
-                    (task_id_str, translated_content, provider_id)
+                updated = self.update_task(
+                    task_info[0],
+                    worker_id=worker_id,
+                    new_status='completed',
+                    unsafe_mode=conn,
+                    **conditions,
                 )
-            
-            # Логируем только после успешного коммита (замок здесь уже отпущен!)
-            success = True
+                if not updated:
+                    stale_worker = True
+                else:
+                    # 2. Выполняем вторую операцию в той же транзакции.
+                    conn.execute(
+                        "INSERT OR REPLACE INTO chunk_results (task_id, translated_content, provider_id) VALUES (?, ?, ?)",
+                        (task_id_str, translated_content, provider_id)
+                    )
+                    # Логируем только после успешного коммита (замок здесь уже отпущен!)
+                    success = True
 
         except Exception as e:
             # with-блок сам сделает rollback, замок отпущен.
             self._log(f"[DB ERROR] Ошибка при сохранении результата для задачи {task_id_str}: {e}")
+
+        if stale_worker:
+            return
 
         # Вызываем task_failed_permanently ТОЛЬКО если транзакция провалилась,
         # и делаем это ВНЕ блока try/with, чтобы гарантировать чистоту контекста.

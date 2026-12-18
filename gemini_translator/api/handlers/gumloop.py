@@ -280,9 +280,16 @@ class GumloopApiHandler(BaseApiHandler):
                             extra={"mode": "stream", "http_status": response.status},
                         )
 
-                    if stream_error and not collected_text:
-                        # finish_reason == "error" приходит с HTTP 200
-                        raise NetworkError(f"Gumloop вернул ошибку: {stream_error}")
+                    if stream_error:
+                        if not collected_text:
+                            # finish_reason == "error" приходит с HTTP 200
+                            raise NetworkError(f"Gumloop вернул ошибку: {stream_error}")
+                        if not allow_incomplete:
+                            raise PartialGenerationError(
+                                f"Ошибка стрима Gumloop: {stream_error}",
+                                partial_text=collected_text,
+                                reason="STREAM_ERROR",
+                            )
 
                     if not collected_text:
                         raise ValidationFailedError(

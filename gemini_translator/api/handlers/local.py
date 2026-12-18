@@ -149,13 +149,13 @@ class LocalApiHandler(BaseApiHandler):
                 if 'choices' in result and result['choices']:
                     choice = result['choices'][0]
                     finish_reason = choice.get('finish_reason')
-
-                    is_successful_stop = (finish_reason == "stop")
-                    is_acceptable_incomplete = (finish_reason == "length" and allow_incomplete)
                     content = choice['message']['content']
 
-                    if is_successful_stop or is_acceptable_incomplete:
-                        if is_acceptable_incomplete:
+                    if finish_reason == "stop":
+                        return content
+
+                    if finish_reason == "length":
+                        if allow_incomplete:
                             # Логируем предупреждение через воркер (это потокобезопасно)
                             if "max_tokens" in payload:
                                 limit_source = f"client max_tokens={payload['max_tokens']}"
@@ -163,15 +163,14 @@ class LocalApiHandler(BaseApiHandler):
                                 limit_source = "server/context limit; client max_tokens was not set"
                             log_payload = {'message': f"[WARN] Ответ локальной модели обрезан лимитом ({limit_source})."}
                             self.worker._post_event('log_message', log_payload)
-                            raise PartialGenerationError(
-                                "Ответ локальной модели обрезан лимитом",
-                                partial_text=content,
-                                reason="LENGTH",
-                            )
-                        
-                        return content
-                    else:
-                        raise ValidationFailedError(f"Генерация остановлена: '{finish_reason}'.")
+                            return content
+                        raise PartialGenerationError(
+                            "Ответ локальной модели обрезан лимитом",
+                            partial_text=content,
+                            reason="LENGTH",
+                        )
+
+                    raise ValidationFailedError(f"Генерация остановлена: '{finish_reason}'.")
 
                 raise Exception(f"Пустой ответ от сервера: {result}")
 

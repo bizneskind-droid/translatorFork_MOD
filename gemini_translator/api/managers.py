@@ -68,8 +68,7 @@ class ApiKeyManager:
     def get_map(self):
         """Возвращает карту воркер-ключ."""
         with self.lock:
-            keys_map = self.keys_map
-        return keys_map
+            return dict(self.keys_map)
     
     def check_key(self, api_key):
         """Проверяет ключ на право работать в данный момент."""
@@ -137,7 +136,7 @@ class ApiKeyManager:
             total = len(self.api_keys)
             
             # Резерв — это те, кто не занят, не отдыхает и не исчерпан
-            reserve = total - (active + exhausted + paused)
+            reserve = total - len(self.active_keys | self.exhausted_keys | self.paused_keys)
             
             return {
                 'active': active,

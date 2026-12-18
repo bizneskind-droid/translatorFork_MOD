@@ -76,11 +76,6 @@ class DeepseekApiHandler(BaseApiHandler):
             return False
         
         self.worker.api_key = client_override.api_key
-        # ДИАГНОСТИКА 2026-10-27 (временно): dphn отдаёт ключ с ошибкой — видно,
-        # какой именно Authorization уходит. Убрать после разбора.
-        print(f"[DPHN DIAG] key_len={len(str(self.worker.api_key))} "
-              f"head={str(self.worker.api_key)[:6]!r} tail={str(self.worker.api_key)[-4:]!r}",
-              file=sys.stderr, flush=True)
         # Дефолтная модель для DeepSeek
         self.worker.model_id = self.worker.model_config.get("id", "deepseek-chat")
         # Берем URL из конфига или ставим дефолт
@@ -195,6 +190,18 @@ class DeepseekApiHandler(BaseApiHandler):
                                     json_str = line_str[6:]
                                     try:
                                         chunk = json.loads(json_str)
+                                        err = chunk.get("error") if isinstance(chunk, dict) else None
+                                        if err:
+                                            err_msg = err.get("message") if isinstance(err, dict) else str(err)
+                                            if not err_msg:
+                                                err_msg = str(err)
+                                            if collected_text:
+                                                raise PartialGenerationError(
+                                                    f"Ошибка внутри SSE-стрима DeepSeek: {err_msg}",
+                                                    partial_text=collected_text,
+                                                    reason="API_ERROR",
+                                                )
+                                            raise NetworkError(f"Ошибка внутри SSE-стрима DeepSeek: {err_msg}")
                                         if 'choices' in chunk and chunk['choices']:
                                             delta = chunk['choices'][0].get('delta', {})
                                             content_part = delta.get('content', '')
@@ -207,6 +214,8 @@ class DeepseekApiHandler(BaseApiHandler):
                                     except json.JSONDecodeError:
                                         continue
                         
+                        except (PartialGenerationError, NetworkError):
+                            raise
                         except Exception as stream_e:
                             if collected_text:
                                 raise PartialGenerationError(
@@ -222,6 +231,11 @@ class DeepseekApiHandler(BaseApiHandler):
                                 attempt=retry_count + 1,
                                 status=finish_reason or "stream",
                                 extra={"mode": "stream", "http_status": response.status},
+                            )
+
+                        if not collected_text.strip():
+                            raise ValidationFailedError(
+                                f"DeepSeek вернул пустой ответ (finish_reason={finish_reason})."
                             )
 
                         if finish_reason == "length" and not allow_incomplete:

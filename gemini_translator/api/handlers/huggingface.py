@@ -212,6 +212,10 @@ class HuggingFaceApiHandler(BaseApiHandler):
                 # Это подавит трейсбек в консоли и отправит ошибку в штатный обработчик ретраев
                 error_msg = f"Сбой сети/SSL ({type(e).__name__}): {e}"
                 raise NetworkError(error_msg, delay_seconds=self.NETWORK_RETRY_DELAY) from e
+            except (RateLimitExceededError, ContentFilterError, NetworkError,
+                    PartialGenerationError, ModelNotFoundError, LocationBlockedError,
+                    ValidationFailedError, TemporaryRateLimitError):
+                raise
             except Exception as e:
                 traceback.print_exc()
                 raise Exception(f"Критическая ошибка HF: {e}")
