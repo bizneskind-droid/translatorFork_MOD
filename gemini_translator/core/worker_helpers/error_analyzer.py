@@ -26,6 +26,8 @@ class ErrorAnalyzer:
         ErrorType.NETWORK:              {'max_attempts': 2, 'allows_chunking': False},
         ErrorType.CONTENT_FILTER:       {'max_attempts': 1, 'allows_chunking': False},
         ErrorType.API_ERROR:            {'max_attempts': 2, 'allows_chunking': True},
+        # Опоры нет — это не сбой сети и не размер пакета: повтор бессмысленен.
+        ErrorType.SEQUENTIAL_REFERENCE_MISSING: {'max_attempts': 1, 'allows_chunking': False},
         ErrorType.CANCEL:               {'max_attempts': 0, 'allows_chunking': False},
     }
     # Общий лимит РАЗНЫХ типов ошибок
@@ -144,6 +146,17 @@ class ErrorAnalyzer:
         if error_for_rules == ErrorType.CANCEL:
             self._record_and_log_failure(task_info, error_for_history, exc)
             return WorkerAction.RETRY_NON_COUNTABLE, error_for_rules, exc
+
+        # Опоры цепочки нет — ни повтор, ни чанкинг её не создадут; при этом
+        # для epub_batch ниже стоит бесконечный ретрай пакетов. Главу без
+        # контекста нельзя переводить вообще, поэтому сразу окончательный провал.
+        if error_for_rules == ErrorType.SEQUENTIAL_REFERENCE_MISSING:
+            self._record_and_log_failure(task_info, error_for_history, exc)
+            self.worker._post_event('log_message', {
+                'message': f"[REFUSED] '{task_name}': нет опоры предыдущей главы — "
+                           f"перевод отменён, повтор не поможет."
+            })
+            return WorkerAction.FAIL_PERMANENTLY, error_for_history, exc
 
         if (
             is_package_task
@@ -284,6 +297,10 @@ class ErrorAnalyzer:
         return WorkerAction.FAIL_PERMANENTLY, error_type, exc
 
     def _classify_exception(self, exc) -> ErrorType:
+        # Опору цепочки ищем по имени, без импорта: prompt_builder тянет lxml/text,
+        # а классификатор должен оставаться лёгким и без циклов импорта.
+        if type(exc).__name__ == "SequentialReferenceMissing":
+            return ErrorType.SEQUENTIAL_REFERENCE_MISSING
         if isinstance(exc, NetworkError):
             return ErrorType.NETWORK
         if isinstance(exc, ContentFilterError):

@@ -71,6 +71,25 @@ def cn_chapter_text(epub_path: str, chapter_rel: str) -> str:
     return "\n".join(paras)
 
 
+def _regrid_to_grid(output_html: str, input_html: str) -> dict | None:
+    """Вернуть ответ модели с восстановленной сеткой абзацев входа (или None).
+
+    Отдельный модуль `regrid` — детерминированный, без модели: границы абзацев
+    входа переносятся на ответ, текст ответа не меняется. None — починить не
+    удалось, вызывающий оставляет прежний отказ стадии.
+    """
+    try:
+        from . import regrid as _regrid
+    except Exception:  # noqa: BLE001 — стадия не должна падать из-за починки
+        return None
+    res = _regrid.regrid_to_input(output_html, input_html)
+    if not res.get("ok") or not res.get("html"):
+        return None
+    if count_paragraphs(res["html"]) != count_paragraphs(input_html):
+        return None
+    return res
+
+
 def count_paragraphs(html_text: str) -> int:
     return len(re.findall(r"<p[^>]*>", html_text, re.I))
 
@@ -140,10 +159,16 @@ def _load_env_pairs(prefix: str) -> dict[str, str]:
     return out
 
 
-def resolve_endpoint(provider_id: str, provider_conf: dict) -> str:
+def resolve_endpoint(provider_id: str, provider_conf: dict,
+                     model_conf: dict | None = None) -> str:
     if provider_id == "agy" or str((provider_conf or {}).get("handler_class") or "") == "AgyApiHandler":
         return "agy"
-    base = (provider_conf or {}).get("base_url") or ""
+    # base_url модели перекрывает провайдерский — ровно как в translate
+    # (DeepseekApiHandler.setup_client). Без этого модель, уведённая на свой
+    # эндпоинт через model_config.base_url (DPHN: lighthouse.dphn.ai/run/text-v),
+    # получала review на api.deepseek.com и 401 на живой ключ.
+    base = ((model_conf or {}).get("base_url")
+            or (provider_conf or {}).get("base_url") or "")
     if not base:
         raise ValueError(
             f"у провайдера {provider_id} нет base_url — "
@@ -442,6 +467,48 @@ def _call_model_agy(model_id: str, prompt: str, timeout: int = DEFAULT_TIMEOUT) 
     return content
 
 
+def _read_openai_sse(resp) -> tuple[str, str | None, int]:
+    """Accumulate an OpenAI-style chat/completions SSE stream.
+
+    Returns (content, finish_reason, reasoning_chars). dphn/yandex-style
+    providers emit the chain of thought in `delta.reasoning` (not
+    `reasoning_content`) — count it for diagnostics, never return it.
+    """
+    content, reasoning_chars, finish_reason = "", 0, None
+    buffer = ""
+    while True:
+        # read1 возвращает то, что уже пришло (обычно один-два SSE-кадра),
+        # не дожидаясь заполнения буфера как resp.read(n).
+        chunk = resp.read1(65536)
+        if not chunk:
+            break
+        buffer += chunk.decode("utf-8", "replace")
+        while "\n" in buffer:
+            line, buffer = buffer.split("\n", 1)
+            line = line.strip()
+            if not line or not line.startswith("data:"):
+                continue
+            data_str = line[len("data:"):].strip()
+            if data_str == "[DONE]":
+                return content, finish_reason, reasoning_chars
+            try:
+                piece = json.loads(data_str)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(piece, dict):
+                continue
+            for choice in piece.get("choices") or []:
+                delta = choice.get("delta") or {}
+                if delta.get("content"):
+                    content += delta["content"]
+                reasoning = delta.get("reasoning") or delta.get("reasoning_content")
+                if reasoning:
+                    reasoning_chars += len(reasoning)
+                if choice.get("finish_reason"):
+                    finish_reason = choice["finish_reason"]
+    return content, finish_reason, reasoning_chars
+
+
 def call_model(endpoint: str, headers: dict, model_id: str, prompt: str,
                max_tokens: int, timeout: int = DEFAULT_TIMEOUT,
                anthropic: bool = False) -> str:
@@ -465,41 +532,145 @@ def call_model(endpoint: str, headers: dict, model_id: str, prompt: str,
     # 91s. Adding `thinking: {"type": "disabled"}` (the same switch the DeepSeek
     # translate handler uses) truly disables it: the identical call answered in
     # 22s with reasoning_chars=0 and full content. Both flags are set.
+    #  dphn (lighthouse.dphn.ai) — отличия от DeepSeek-транспорта, проверено
+    # на гл.282 (2026-10-26):
+    #  1. thinking выключается только `chat_template_kwargs: {thinking: false}`;
+    #     `thinking: {type: disabled}` провайдер игнорирует и весь бюджет уходит
+    #     в message.reasoning (content=null, finish_reason=length).
+    #  2. Cloudflare перед dphn отбивает голый urllib `403 error code: 1010`
+    #     (User-Agent запрещён). Подставной UA проходит.
+    #  3. thinking можно ВКЛЮЧИТЬ, но reasoning и content делят один max_tokens.
+    #     Замер на тексте в 20k: при max_tokens=4000 и budget=3000 модель думает
+    #     до упора (reasoning 16954, content=0, finish=length); при
+    #     max_tokens=16000 — thinking 8452 токена, content 16582, finish=stop, 27 с.
+    #     Поэтому при включённом thinking бюджет ответа удваивается (см. ниже).
+    #     `reasoning_budget` — не жёсткий лимит, а пожелание.
+    # Текст у dphn приходит в content, когда thinking выключен, поэтому парсер
+    # ниже не меняется.
+    dphn = "dphn" in str(endpoint).lower()
+    # boss (reformboss) — дипсики там думают ПО УМОЛЧАНИЮ и без явного поля
+    # отдают content=null, весь текст в reasoning_content; движок читает только
+    # content → empty_reply/api_error. Замер на гл.883 (81 абзац):
+    #   thinking disabled      pro 93 с 81/81 reason=0 | flash 30 с 81/81 reason=0
+    #   chat_template_kwargs   pro 184 с 81/81 reason=11832 | flash 183 с 63/81
+    #   reasoning_effort=none  pro 400 Bad Request, flash 56 с
+    # BOSS_THINKING повторяет семантику DPHN_THINKING (off по умолчанию;
+    # <токены> включает thinking с бюджетом; unlimited — без лимита).
+    # boss игнорирует reasoning_effort и понимает только thinking{type,budget_tokens}.
+    boss = "reformboss" in str(endpoint).lower() or "boss" in str(endpoint).lower()
     reasoning_off = "deepseek" in str(model_id).lower()
+    # DPHN_THINKING=off (дефолт) — thinking выключен: замер на review-пакете
+    # гл.327 (21k знаков): off+stream 25–35 с, thinking 106–110 с и reasoning
+    # 28–31k знаков при том же по объёму ответе — смысла в нём нет.
+    # DPHN_THINKING=<токены> включает thinking и ДОБАВЛЯЕТ бюджет сверху:
+    # reasoning тратится из того же max_tokens, и без запаса ответ обрезается
+    # (замер: max_tokens=8000 + thinking обрезался по length, 16000 хватило).
+    # DPHN_THINKING=unlimited — thinking БЕЗ ограничения: ни reasoning_effort,
+    # ни reasoning_budget не шлём (dphn отвечает 400 на reasoning_effort, и
+    # reasoning_budget — только пожелание), а max_tokens поднимаем до потолка,
+    # чтобы размышления не съели ответ (reasoning и content делят один лимит).
+    DPHN_MAX_TOKENS_UNLIMITED = 1_000_000
+    dphn_thinking = 0
+    dphn_unlimited = False
+    if dphn:
+        raw_think = str(os.environ.get("DPHN_THINKING", "off")).strip().lower()
+        if raw_think in ("unlimited", "unbounded", "inf", "-1"):
+            dphn_unlimited = True
+        elif raw_think not in ("off", "0", "none", "false", ""):
+            try:
+                dphn_thinking = max(256, int(raw_think))
+            except ValueError:
+                dphn_thinking = 2048
+    boss_thinking = 0
+    boss_unlimited = False
+    if boss:
+        raw_think = str(os.environ.get("BOSS_THINKING", "off")).strip().lower()
+        if raw_think in ("unlimited", "unbounded", "inf", "-1"):
+            boss_unlimited = True
+        elif raw_think not in ("off", "0", "none", "false", ""):
+            try:
+                boss_thinking = max(256, int(raw_think))
+            except ValueError:
+                boss_thinking = 4096
     payload = {
         "model": model_id,
-        "max_tokens": max_tokens,
+        # запас — сам бюджет thinking плюс 50% (reasoning перебирает пожелание)
+        "max_tokens": (DPHN_MAX_TOKENS_UNLIMITED if (dphn_unlimited or boss_unlimited) else
+                       max_tokens + ((dphn_thinking or boss_thinking) * 3 // 2
+                                     if (dphn_thinking or boss_thinking) else 0)),
         "messages": [{"role": "user", "content": prompt}],
     }
-    if reasoning_off:
+    if dphn:
+        if dphn_unlimited:
+            payload["chat_template_kwargs"] = {"thinking": True}
+        elif dphn_thinking:
+            payload["reasoning_effort"] = "low"
+            payload["chat_template_kwargs"] = {"thinking": True,
+                                               "reasoning_budget": dphn_thinking}
+        else:
+            payload["reasoning_effort"] = "none"
+            payload["chat_template_kwargs"] = {"thinking": False}
+    elif boss:
+        if boss_unlimited:
+            payload["thinking"] = {"type": "enabled"}
+        elif boss_thinking:
+            payload["thinking"] = {"type": "enabled", "budget_tokens": boss_thinking}
+        else:
+            payload["thinking"] = {"type": "disabled"}
+    elif reasoning_off:
         payload["reasoning_effort"] = "none"
         payload["thinking"] = {"type": "disabled"}
 
+    # claude-транспорт шлёт stream: True по той же причине: шлюз (Cloudflare)
+    # рвёт нестриминговый ответ дольше ~100 с — 524 не дождавшись байт.
+    # boss при включённом thinking отвечает дольше 100 с (замер: 184 с), так что
+    # с thinking тоже стримим.
+    stream = bool(dphn) or bool(boss_thinking or boss_unlimited)
+    if stream:
+        payload["stream"] = True
+
+    req_headers = dict(headers)
+    if dphn:
+        req_headers["User-Agent"] = "curl/8.5.0"
+    if stream:
+        req_headers["Accept"] = "text/event-stream"
+    content, finish_reason, reasoning_chars = "", None, 0
     req = urllib.request.Request(endpoint, data=json.dumps(payload).encode("utf-8"),
-                                 headers=headers)
+                                 headers=req_headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            payload = json.loads(r.read().decode("utf-8"))
+            if stream:
+                content, finish_reason, reasoning_chars = _read_openai_sse(r)
+            else:
+                payload = json.loads(r.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         detail = e.read().decode("utf-8", "replace")[:500]
         raise RuntimeError(f"HTTP {e.code}: {detail}")
     except urllib.error.URLError as e:
         raise RuntimeError(f"нет соединения: {e}")
 
-    choices = payload.get("choices") or []
-    if not choices:
-        raise RuntimeError(f"пустой ответ: {json.dumps(payload)[:300]}")
-    choice = choices[0]
-    content = (choice.get("message") or {}).get("content") or ""
+    # --- нестриминговый путь: у стриминга content/finish_reason/reasoning_chars
+    # уже заполнены _read_openai_sse, перезаписывать их нельзя.
+    if not stream:
+        content, finish_reason, reasoning_chars = "", None, 0
+        choices = payload.get("choices") or []
+        if not choices:
+            raise RuntimeError(f"пустой ответ: {json.dumps(payload)[:300]}")
+        choice = choices[0]
+        content = (choice.get("message") or {}).get("content") or ""
+        finish_reason = choice.get("finish_reason")
+        msg = choice.get("message") or {}
+        reasoning_chars = len(msg.get("reasoning_content") or msg.get("reasoning") or "")
     if not content:
         # DS4F drift (2026-09-19): reasoning is emitted even with
         # reasoning_effort=none and consumes the whole max_tokens budget, so
         # content comes back empty with finish_reason=max_tokens. Report that
         # plainly instead of letting it surface as a nameless empty_reply.
-        reasoning = (choice.get("message") or {}).get("reasoning_content") or ""
+        # dphn называет поле `reasoning` (не `reasoning_content`) — SSE-парсер
+        # считает его отдельно.
         raise EmptyContentError(
             "пустой content (finish_reason=%s, reasoning_chars=%d, max_tokens=%s)"
-            % (choice.get("finish_reason"), len(reasoning), max_tokens))
+            % (finish_reason, reasoning_chars, max_tokens))
     return content
 
 
@@ -647,14 +818,20 @@ def review_package(*, cn_epub: str, chapters: list[str], project_folder: str,
                                           "source_file": src_file}))
             continue
         src_p, en_p = paras_src[chapter_rel], paras_en[chapter_rel]
+        grid_fix = None
         if para_check != "off" and out_paras != src_p and out_paras != en_p:
-            results.append((chapter_rel, {"chapter": chapter_rel, "ok": False,
-                                          "status": "paragraph_mismatch",
-                                          "source_paragraphs": src_p,
-                                          "review_paragraphs": out_paras,
-                                          "en_paragraphs": en_p,
-                                          "source_file": src_file}))
-            continue
+            # Ответ НЕ выбрасываем: сетка входа переносится на него (regrid).
+            grid_fix = _regrid_to_grid(body, html_text)
+            if grid_fix is None:
+                results.append((chapter_rel, {"chapter": chapter_rel, "ok": False,
+                                              "status": "paragraph_mismatch",
+                                              "source_paragraphs": src_p,
+                                              "review_paragraphs": out_paras,
+                                              "en_paragraphs": en_p,
+                                              "source_file": src_file}))
+                continue
+            body = grid_fix["html"]
+            out_paras = count_paragraphs(body)
         counts_match = out_paras == src_p
         changed = body.strip() != html_text.strip()
         edits = diff_paragraphs(html_text, body) if (changed and counts_match) else []
@@ -665,6 +842,8 @@ def review_package(*, cn_epub: str, chapters: list[str], project_folder: str,
                                       "review_paragraphs": out_paras,
                                       "en_paragraphs": en_p,
                                       "merged_paragraphs": src_p - out_paras if out_paras < src_p else 0,
+                                      "grid_repaired": ({k: v for k, v in grid_fix.items()
+                                                         if k != "html"} if grid_fix else None),
                                       "glossary_terms": len(entries),
                                       "edit_count": len(edits),
                                       "edits": edits,
@@ -784,20 +963,32 @@ def review_chapter(*, cn_epub: str, chapter_rel: str, translated_html: str,
     # from split tags, `…` fragments) — the source chapter's own count, which is
     # what assembly splices against. Growth past the input is always rejected.
     merged = src_paras - out_paras if out_paras < src_paras else 0
+    grid_fix = None
     if para_check != "off" and out_paras != src_paras and out_paras != en_paras:
-        return {"chapter": chapter_rel, "ok": False,
-                "status": "paragraph_mismatch",
-                "source_paragraphs": src_paras, "review_paragraphs": out_paras,
-                "en_paragraphs": en_paras,
-                "glossary_terms": len(entries)}
+        # Ответ НЕ выбрасываем: границы абзацев входа переносятся на него
+        # детерминированно (regrid), правки модели при этом остаются целыми.
+        # Так закрывается обычный случай «модель склеила пару абзацев».
+        grid_fix = _regrid_to_grid(cleaned, translated_html)
+        if grid_fix is None:
+            return {"chapter": chapter_rel, "ok": False,
+                    "status": "paragraph_mismatch",
+                    "source_paragraphs": src_paras, "review_paragraphs": out_paras,
+                    "en_paragraphs": en_paras,
+                    "glossary_terms": len(entries)}
+        cleaned = grid_fix["html"]
+        out_paras = count_paragraphs(cleaned)
+        merged = src_paras - out_paras if out_paras < src_paras else 0
 
     counts_match = out_paras == src_paras
     changed = cleaned.strip() != translated_html.strip()
     edits = diff_paragraphs(translated_html, cleaned) if (changed and counts_match) else []
+    if grid_fix is not None:
+        grid_fix = {k: v for k, v in grid_fix.items() if k != "html"}
     return {"chapter": chapter_rel, "ok": True,
             "status": "changed" if changed else "unchanged",
             "source_paragraphs": src_paras, "review_paragraphs": out_paras,
             "en_paragraphs": en_paras, "merged_paragraphs": merged,
+            "grid_repaired": grid_fix,
             "glossary_terms": len(entries),
             "cn_chars": len(cn_text),
             "edit_count": len(edits),

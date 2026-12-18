@@ -62,6 +62,7 @@ class AgyApiHandler(BaseApiHandler):
     """
 
     _logger = logging.getLogger("agy.handler")
+    supports_glossary_stream = True
 
     # Жёсткий запрет инструментов на уровне промпта.
     #
@@ -78,6 +79,12 @@ class AgyApiHandler(BaseApiHandler):
         "Do not attempt to save, write, or store the result anywhere — "
         "output it inline as plain text/HTML as instructed above.\n"
     )
+    _NO_TOOLS_ONLY_DIRECTIVE = (
+        "\n\n## TOOL POLICY (STRICT)\n"
+        "You have NO tools available. Do NOT call any tool "
+        "(no run_command, view_file, write_to_file, grep_search, or any function call).\n"
+    )
+
 
     # Уровни, которые понимает `agy --effort`.
     _VALID_EFFORT = {"low", "medium", "high", "xhigh", "max"}
@@ -160,11 +167,23 @@ class AgyApiHandler(BaseApiHandler):
 
     def _build_subprocess_env(self):
         env = dict(os.environ)
-        extra_env = (self.worker.provider_config or {}).get("env")
-        if isinstance(extra_env, dict):
-            for key, value in extra_env.items():
-                if value is not None:
-                    env[str(key)] = str(value)
+        model_cfg = self.worker.model_config if isinstance(
+            self.worker.model_config, dict
+        ) else {}
+        # Порядок: окружение процесса → env провайдера → env модели.
+        # Env модели нужен, чтобы один и тот же `agy` ходил разными аккаунтами:
+        # у CLI один глобальный OAuth-слот (keyring или
+        # ~/.gemini/antigravity-cli/antigravity-oauth-token), поэтому отдельный
+        # аккаунт задаётся своим HOME с токеном и принудительно файловым
+        # хранилищем (AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1).
+        for source in (
+            (self.worker.provider_config or {}).get("env"),
+            model_cfg.get("env"),
+        ):
+            if isinstance(source, dict):
+                for key, value in source.items():
+                    if value is not None:
+                        env[str(key)] = str(value)
         return env
 
     # ── Основной вызов ───────────────────────────────────────────────────
@@ -221,6 +240,7 @@ class AgyApiHandler(BaseApiHandler):
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                limit=16 * 1024 * 1024,
                 cwd=workdir,
                 env=self._build_subprocess_env(),
             )
@@ -337,6 +357,134 @@ class AgyApiHandler(BaseApiHandler):
 
         return self._parse_stream_json(stdout_text, allow_incomplete)
 
+    async def call_glossary_stream(self, setup_prompt, chapter_prompts, log_prefix="[Glossary stream]"):
+        """Run one glossary setup turn, then one stream-json turn per chapter payload."""
+        if not self.binary:
+            raise ModelNotFoundError("Antigravity CLI (`agy`) не найден.")
+
+        cmd = self._build_command()
+        cmd.extend(["--input-format", "stream-json"])
+        workdir = tempfile.mkdtemp(prefix="agy_glossary_stream_")
+        process = None
+        stderr_task = None
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                limit=16 * 1024 * 1024,
+                cwd=workdir,
+                env=self._build_subprocess_env(),
+            )
+            stdin = process.stdin
+            stdout = process.stdout
+            stderr = process.stderr
+            if stdin is None or stdout is None or stderr is None:
+                raise NetworkError("Не удалось открыть stream-json каналы agy.")
+
+            async def drain_stderr():
+                return await stderr.read()
+
+            stderr_task = asyncio.create_task(drain_stderr())
+
+            async def send_turn(content, label):
+                wire = json.dumps(
+                    {"event": "user", "message": {"content": content}},
+                    ensure_ascii=False,
+                ) + "\n"
+                self.worker.settings_manager.increment_request_count(
+                    self.worker.api_key, self.worker.model_id
+                )
+                stdin.write(wire.encode("utf-8"))
+                await stdin.drain()
+                self._debug_record_request(
+                    {"method": "SUBPROCESS_STREAM_TURN", "binary": self.binary,
+                     "args": cmd[1:], "stdin": content,
+                     "stdin_bytes": len(content.encode("utf-8")), "turn": label},
+                    extra={"use_stream": True, "glossary_stream": True},
+                )
+
+                event_lines = []
+                agent_text = ""
+                foreign_steps = []
+                while True:
+                    line = await asyncio.wait_for(stdout.readline(), timeout=self.timeout)
+                    if not line:
+                        err = b""
+                        if stderr_task.done():
+                            err = stderr_task.result()
+                        raise NetworkError(
+                            f"agy завершился до result ({label}); exit={process.returncode}; "
+                            f"stderr={err.decode('utf-8', errors='replace')[-1000:]}"
+                        )
+                    event_lines.append(line)
+                    try:
+                        event = json.loads(line.decode("utf-8", errors="replace"))
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(event, dict):
+                        continue
+                    if event.get("event") == "step_update":
+                        step = event.get("step_update") or {}
+                        if step.get("step_type") == "agent_response":
+                            agent_text += step.get("text_delta") or ""
+                        elif step.get("step_type") and step.get("step_type") not in (
+                            "user_input", "error_message", "system_message"
+                        ):
+                            foreign_steps.append(str(step.get("step_type")))
+                    if event.get("event") == "result":
+                        result = event.get("result") or {}
+                        status = str(result.get("status") or "").upper()
+                        if status and status != "SUCCESS":
+                            self._raise_for_result_error(result)
+                        if foreign_steps:
+                            raise ValidationFailedError(
+                                "agy отработал как агент во время glossary stream: "
+                                + ", ".join(foreign_steps[:5])
+                            )
+                        response = result.get("response") or agent_text
+                        if not isinstance(response, str) or not response.strip():
+                            raise ValidationFailedError(
+                                f"agy вернул пустой ответ на ходе {label}."
+                            )
+                        self._debug_record_response(
+                            result,
+                            status=status or "SUCCESS",
+                            extra={"turn": label, "mode": "glossary_stream"},
+                        )
+                        return response
+
+            responses = []
+            await send_turn(setup_prompt + self._NO_TOOLS_ONLY_DIRECTIVE, "setup")
+            for index, content in enumerate(chapter_prompts, 1):
+                responses.append(await send_turn(
+                    content + self._NO_TOOLS_ONLY_DIRECTIVE, f"chapter-{index}"
+                ))
+
+            stdin.close()
+            return responses
+        except asyncio.TimeoutError as exc:
+            if process and process.returncode is None:
+                process.kill()
+                await process.wait()
+            raise NetworkError(
+                f"agy glossary stream timed out after {self.timeout}s", delay_seconds=30
+            ) from exc
+        except asyncio.CancelledError:
+            if process and process.returncode is None:
+                process.kill()
+                await process.wait()
+            raise
+        finally:
+            if process and process.returncode is None:
+                process.kill()
+                await process.wait()
+            if stderr_task and not stderr_task.done():
+                stderr_task.cancel()
+            shutil.rmtree(workdir, ignore_errors=True)
+
+
     # ── Разбор NDJSON-потока событий ─────────────────────────────────────
     def _parse_stream_json(self, stdout_text, allow_incomplete):
         if not stdout_text:
@@ -423,7 +571,7 @@ class AgyApiHandler(BaseApiHandler):
         # а передаём как есть на этап структурного выравнивания ИИ (realign).
         if not re.search(r"<p\b", text, re.I):
             if len(text.strip()) > 200:
-                logger.warning(
+                self._logger.warning(
                     f"agy вернул текст без HTML-абзацев ({len(text)} символов). "
                     "Передаём ответ на этап выравнивания структуры ИИ (realign)."
                 )

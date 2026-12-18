@@ -6,6 +6,67 @@ import time
 import re
 
 _CJK_RE = re.compile(r'[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af]')
+_GLOSSARY_DATA_START = '[[[HERMES_GLOSSARY_DATA_START]]]'
+_GLOSSARY_DATA_END = '[[[HERMES_GLOSSARY_DATA_END]]]'
+_STREAM_TURN_PREFIX = (
+    "STREAM TRANSPORT: Apply the extraction task already given to only the "
+    "chapter pair(s) in this message. Return the requested JSON for these "
+    "chapter(s) only.\n"
+)
+
+
+def _build_glossary_stream_turns(user_prompt, chapter_payloads, handler):
+    if user_prompt.count(_GLOSSARY_DATA_START) != 1 or user_prompt.count(_GLOSSARY_DATA_END) != 1:
+        raise ValidationFailedError('В собранном glossary prompt не найдены уникальные маркеры данных.')
+    start = user_prompt.index(_GLOSSARY_DATA_START)
+    end = user_prompt.index(_GLOSSARY_DATA_END)
+    if end < start:
+        raise ValidationFailedError('Маркеры данных glossary prompt идут в неверном порядке.')
+    payload = user_prompt[start + len(_GLOSSARY_DATA_START):end]
+    expected = '\n\n-----\n\n'.join(chapter_payloads)
+    if expected not in payload:
+        raise ValidationFailedError('Собранные главы не найдены внутри glossary data markers.')
+
+    setup_prompt = user_prompt[:start] + user_prompt[end + len(_GLOSSARY_DATA_END):]
+    setup_prompt += (
+        "\n\nSTREAM TRANSPORT: This is the shared-prompt setup turn. "
+        "The chapter data is intentionally omitted. Wait for the following user turns "
+        "containing chapter data and apply the task above to each turn."
+    )
+    marker = '<processing_target>'
+    close_marker = '</processing_target>'
+
+    max_turn_bytes = int(getattr(handler, 'glossary_stream_max_turn_bytes', 170 * 1024))
+    chapter_prompts = []
+    chapter_batches = []
+    current_payloads = []
+    current_indices = []
+
+    def append_batch():
+        text = '\n\n-----\n\n'.join(current_payloads)
+        chapter_prompts.append(
+            f'{_STREAM_TURN_PREFIX}{marker}\n{text}\n{close_marker}'
+        )
+        chapter_batches.append(list(current_indices))
+
+    for index, chapter_text in enumerate(chapter_payloads):
+        candidate_payloads = current_payloads + [chapter_text]
+        candidate = '\n\n-----\n\n'.join(candidate_payloads)
+        candidate_message = f'{_STREAM_TURN_PREFIX}{marker}\n{candidate}\n{close_marker}'
+        if current_payloads and len(candidate_message.encode('utf-8')) > max_turn_bytes:
+            append_batch()
+            current_payloads = []
+            current_indices = []
+            candidate_message = f'{_STREAM_TURN_PREFIX}{marker}\n{chapter_text}\n{close_marker}'
+        if len(candidate_message.encode('utf-8')) > max_turn_bytes:
+            raise ValidationFailedError(
+                f'Одна глава превышает лимит glossary stream {max_turn_bytes} байт.'
+            )
+        current_payloads.append(chapter_text)
+        current_indices.append(index)
+    if current_payloads:
+        append_batch()
+    return setup_prompt, chapter_prompts, chapter_batches
 
 from bs4 import BeautifulSoup
 
@@ -30,19 +91,26 @@ class GlossaryBatchProcessor(BaseTaskProcessor):
 
         log_prefix = f"Глоссарий для пакета из {len(chapter_paths)} глав"
 
+        pairs = []
+        chapter_payloads = []
         try:
-            processed_parts = []
-            with zipfile.ZipFile(open(epub_path_or_object, 'rb'), "r") as zf:
-                for chapter_path in chapter_paths:
-                    raw_html = zf.read(chapter_path).decode("utf-8", "ignore")
-                    soup = BeautifulSoup(raw_html, 'html.parser')
-                    body_tag = soup.body
-                    if body_tag:
-                        processed_parts.append(body_tag.get_text(separator='\n', strip=True))
-                    else:
-                        processed_parts.append(raw_html)
-
-            full_text_for_api = "\n\n-----\n\n".join(processed_parts) if len(processed_parts) > 1 else (processed_parts[0] if processed_parts else "")
+            translation = getattr(self.worker, 'glossary_translation_epub', None)
+            if translation:
+                from gemini_translator.glossary_pairs import read_pairs
+                mapping = self.worker.glossary_translation_members
+                members = {name: mapping[name] for name in chapter_paths}
+                pairs = [pair for _, pair in read_pairs(epub_path_or_object, translation, members)]
+                processed_parts = [pair.render() for pair in pairs]
+                chapter_payloads = list(processed_parts)
+            else:
+                processed_parts = []
+                with open(epub_path_or_object, 'rb') as stream, zipfile.ZipFile(stream) as zf:
+                    for chapter_path in chapter_paths:
+                        raw_html = zf.read(chapter_path).decode('utf-8', 'ignore')
+                        body = BeautifulSoup(raw_html, 'html.parser').body
+                        processed_parts.append(body.get_text(separator='\n', strip=True) if body else raw_html)
+                chapter_payloads = list(processed_parts)
+            full_text_for_api = '\n\n-----\n\n'.join(processed_parts)
 
             if not full_text_for_api.strip():
                 return task_info, True, 'SUCCESS', "Пакет для задачи пуст"
@@ -54,13 +122,20 @@ class GlossaryBatchProcessor(BaseTaskProcessor):
             'send_notes_in_sequence': getattr(self.worker, 'send_notes_in_sequence', True),
             'glossary_merge_mode': getattr(self.worker, 'glossary_merge_mode', 'supplement'),
             'initial_glossary_list': getattr(self.worker, 'initial_glossary_list', []),
-            'system_instruction': getattr(self.worker, 'system_instruction', None)
+            'system_instruction': getattr(self.worker, 'system_instruction', None),
+            'glossary_is_paired': bool(getattr(self.worker, 'glossary_translation_epub', None)),
         }
 
+        handler = getattr(self.worker, 'api_handler_instance', None)
+        use_glossary_stream = bool(
+            chapter_payloads and getattr(handler, 'supports_glossary_stream', False)
+        )
         user_prompt, _, _, log_info, full_context_glossary = self.worker.prompt_builder.prepare_for_glossary_generation(
             full_text_for_api,
             settings=settings_for_prompt,
-            task_manager=self.worker.task_manager
+            task_manager=self.worker.task_manager,
+            text_placeholder=(_GLOSSARY_DATA_START, _GLOSSARY_DATA_END)
+            if use_glossary_stream else None,
         )
 
         if log_info:
@@ -72,6 +147,7 @@ class GlossaryBatchProcessor(BaseTaskProcessor):
 
         raw_response = ""
         json_text = ""
+        response_pair_scopes = {}
         try:
             operation_context = self._build_operation_context(
                 task_info,
@@ -79,14 +155,51 @@ class GlossaryBatchProcessor(BaseTaskProcessor):
                 chapters=chapter_paths,
                 task_type='glossary_batch_task',
             )
-            raw_response = await self._execute_api_call(
-                user_prompt,
-                log_prefix,
-                task_info=task_info,
-                operation_context=operation_context,
-                allow_incomplete=True,
-                use_stream=use_stream
-            )
+            if use_glossary_stream:
+                setup_prompt, chapter_prompts, chapter_batches = _build_glossary_stream_turns(
+                    user_prompt, chapter_payloads, handler
+                )
+                with self.worker.debug_operation_context(operation_context):
+                    turn_responses = await handler.call_glossary_stream(
+                        setup_prompt, chapter_prompts, log_prefix
+                    )
+                merged_response = {}
+                for turn_index, turn_response in enumerate(turn_responses):
+                    turn_json = clean_html_content(turn_response)
+                    try:
+                        turn_data = json.loads(turn_json)
+                    except json.JSONDecodeError as exc:
+                        repaired = repair_json_string(turn_json)
+                        try:
+                            turn_data = json.loads(repaired) if repaired else None
+                        except json.JSONDecodeError:
+                            turn_data = None
+                    if not isinstance(turn_data, dict):
+                        raise ValidationFailedError(
+                            'agy glossary stream вернул невалидный JSON главы.'
+                        )
+                    for key, value in turn_data.items():
+                        if key in merged_response and merged_response[key] != value:
+                            self._raise_validation_error(
+                                f'agy вернул конфликтующие записи для ключа {key!r} из разных ходов.',
+                                turn_response,
+                            )
+                        merged_response[key] = value
+                    scoped_payloads = chapter_batches[turn_index]
+                    if pairs:
+                        scoped_pairs = [pairs[index] for index in scoped_payloads]
+                        for key in turn_data:
+                            response_pair_scopes.setdefault(key, []).extend(scoped_pairs)
+                raw_response = json.dumps(merged_response, ensure_ascii=False)
+            else:
+                raw_response = await self._execute_api_call(
+                    user_prompt,
+                    log_prefix,
+                    task_info=task_info,
+                    operation_context=operation_context,
+                    allow_incomplete=True,
+                    use_stream=use_stream
+                )
             json_text = clean_html_content(raw_response)
         except PartialGenerationError as e:
             self.worker._post_event('log_message', {'message': "[WARN] Ответ JSON оборван. Запускаю протокол 'Феникс'..."})
@@ -133,7 +246,11 @@ class GlossaryBatchProcessor(BaseTaskProcessor):
                 raw_rus = value.get("rus") or value.get("translation") or ""
                 if not raw_rus:
                     continue
-                rus = str(raw_rus).replace('—', '–')
+                candidate_pairs = response_pair_scopes.get(original) or pairs
+                if pairs and (not isinstance(raw_rus, str) or not any(
+                        pair.contains(original, raw_rus) for pair in candidate_pairs)):
+                    continue
+                rus = raw_rus if pairs else str(raw_rus).replace('—', '–')
                 note = str(value.get("note", "")).replace('—', '–')
                 if not force_accept and not re.search(r'[а-яА-ЯёЁ]', rus) and not re.search(r'[а-яА-ЯёЁ]', note):
                     continue
@@ -142,10 +259,15 @@ class GlossaryBatchProcessor(BaseTaskProcessor):
                 pre_validated_glossary_list.append({"original": original, "rus": rus, "note": note})
 
             if not pre_validated_glossary_list:
+                if pairs and parsed_glossary_dict:
+                    self._raise_validation_error(
+                        'Ни один термин ответа не прошёл проверку по паре оригинал + перевод.',
+                        raw_response or json_text,
+                    )
                 return task_info, True, 'SUCCESS', "AI не вернул валидных терминов."
 
             truly_validated_glossary_list = []
-            if not force_accept:
+            if not pairs and not force_accept:
                 text_validator = SmartGlossaryFilter()
                 ai_glossary_as_dict = {
                     item['original']: {'rus': item['rus'], 'note': item['note']}

@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 
 import os
+import re
 import zipfile
 from collections import Counter
 
@@ -18,6 +19,20 @@ from gemini_translator.utils.text import clean_html_content, prettify_html
 
 class EpubBatchProcessor(BaseTaskProcessor):
     SAVE_CHAPTERS_KEY = "save_chapters"
+
+    _NEW_TERMS_TAIL_RE = re.compile(r'<!--\s*NEW_TERMS\b.*?-->', re.S)
+
+    def _extract_new_terms_tail(self, raw_response):
+        """Хвост NEW_TERMS, который модель поставила после последнего </html>.
+
+        Батч-парсер отрезает всё после </body>, поэтому хвост терялся до записи
+        файлов и harvest-terms видел пустой список. Хвост пишется в КАЖДУЮ главу
+        пакета: harvest сканирует следующий пакет, а не текущий.
+        """
+        if isinstance(raw_response, dict):
+            raw_response = raw_response.get("response") or ""
+        match = self._NEW_TERMS_TAIL_RE.search(raw_response or '')
+        return match.group(0).strip() if match else ''
 
     def _get_filter_repack_save_chapter_set(self, task_payload, chapter_list):
         if not task_payload or len(task_payload) <= 3 or not isinstance(task_payload[3], dict):
@@ -108,7 +123,7 @@ class EpubBatchProcessor(BaseTaskProcessor):
         })
         return raw_response, report
 
-    def _save_successful_chapters(self, successful_chapters_data, file_suffix, log_prefix, save_chapter_set=None):
+    def _save_successful_chapters(self, successful_chapters_data, file_suffix, log_prefix, save_chapter_set=None, new_terms_tail=""):
         successful_paths = []
         save_failed_paths = []
         registrations_to_make = []
@@ -131,6 +146,8 @@ class EpubBatchProcessor(BaseTaskProcessor):
 
                 with open(out_path, "w", encoding="utf-8") as output_file:
                     output_file.write(final_html)
+                    if new_terms_tail:
+                        output_file.write("\n" + new_terms_tail + "\n")
 
                 relative_path = os.path.relpath(out_path, self.worker.output_folder)
                 registrations_to_make.append((original_path, file_suffix, relative_path))
@@ -233,6 +250,7 @@ class EpubBatchProcessor(BaseTaskProcessor):
                     self.worker.provider_config["file_suffix"],
                     "JSON EPUB BATCH",
                     save_chapter_set=save_chapter_set,
+                    new_terms_tail=self._extract_new_terms_tail(raw_response),
                 )
                 for path in save_failed_paths:
                     if path not in failed_chapters_paths:
@@ -311,6 +329,7 @@ class EpubBatchProcessor(BaseTaskProcessor):
             self.worker.provider_config["file_suffix"],
             "BATCH",
             save_chapter_set=save_chapter_set,
+            new_terms_tail=self._extract_new_terms_tail(raw_response),
         )
         for path in save_failed_paths:
             if path not in failed_chapters_paths:

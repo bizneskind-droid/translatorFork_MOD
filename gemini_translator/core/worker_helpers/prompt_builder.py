@@ -21,6 +21,17 @@ from gemini_translator.utils.epub_json import (
 from gemini_translator.utils.glossary_tools import GlossaryAggregator
 from gemini_translator.utils.helpers import TokenCounter
 
+class SequentialReferenceMissing(ValueError):
+    """Sequential-перевод требует опору предыдущей главы, а её нет.
+
+    Наследник ValueError намеренно: воркер оборачивает только
+    (ValidationFailedError, PartialGenerationError, ValueError) — любой другой
+    тип исключения уходил в легаси-путь и переводил главу ВСЛЕПУЮ, без опоры
+    (так ушла глава 300). Плюс к этому ErrorAnalyzer считает эту ошибку
+    неповторяемой (SEQUENTIAL_REFERENCE_MISSING).
+    """
+
+
 class PromptBuilder:
     BOUNDARY_MARKER = "<!-- {chapter_id} -->"
     MEDIA_PLACEHOLDER = "<!-- MEDIA_{index} -->"
@@ -67,6 +78,12 @@ Any earlier instruction about raw HTML or chapter boundary markers is overridden
             if self._normalize_chapter_path(path)
         }
         self.sequential_reference_char_limit = max(0, int(sequential_reference_char_limit or 0))
+        # Начало КНИГИ — первая глава порядка цепочки. Только у неё опоры нет
+        # по определению; всё, что ниже, обязано опираться на предыдущую главу.
+        self.sequential_book_start = (
+            self._normalize_chapter_path(self.sequential_chapter_order[0])
+            if self.sequential_chapter_order else ""
+        )
         self.system_instruction = None
         self.media_map = {}
 
@@ -97,7 +114,14 @@ Any earlier instruction about raw HTML or chapter boundary markers is overridden
                 break
         if not first_current:
             return None
-        if first_current in self.sequential_chain_starts:
+        # Старт цепочки — только самая первая глава всей цепочки
+        # (sequential_chain_starts[0]), а не «начало этой пачки»: пачка может
+        # начинаться с середины, и опору у неё забирать нельзя.
+        chain_start = ""
+        for path in self.sequential_chain_starts:
+            chain_start = path
+            break
+        if first_current == chain_start:
             return None
 
         normalized_order = [
@@ -108,6 +132,8 @@ Any earlier instruction about raw HTML or chapter boundary markers is overridden
         try:
             current_index = normalized_order.index(first_current)
         except ValueError:
+            # Главы нет в порядке цепочки: опоры не найти. Молча «без контекста» нельзя —
+            # это и есть тихая деградация, поэтому отказ (ловится в _build_previous_chapter_reference).
             return None
 
         if current_index <= 0:
@@ -143,14 +169,19 @@ Any earlier instruction about raw HTML or chapter boundary markers is overridden
             project_folder = getattr(self.project_manager, "project_folder", "")
             reference_path = os.path.join(project_folder, rel_path.replace("/", os.sep))
 
-        # Мастер-EPUB главнее проекта: в книге есть правки, которых нет в проекте.
+        # Опора — ТОЛЬКО опубликованная книга (мастер-EPUB). Файл проекта — черновик
+        # непроверенного/неопубликованного прогона; подставлять его молча нельзя.
+        # Нет главы в мастере — отказ (SequentialReferenceMissing выше), а не подмена.
+        # Вернуть проект как источник: env TRANSLATOR_SEQUENTIAL_ALLOW_PROJECT_REFERENCE=1.
         reference_text = self._load_master_epub_reference(previous_chapter_path)
-        if not reference_text:
+        if not reference_text and os.environ.get("TRANSLATOR_SEQUENTIAL_ALLOW_PROJECT_REFERENCE") == "1":
             try:
                 with open(reference_path, "r", encoding="utf-8") as reference_file:
                     reference_text = reference_file.read()
             except OSError:
                 return ""
+        if not reference_text:
+            return ""
 
         if self.sequential_reference_char_limit and len(reference_text) > self.sequential_reference_char_limit:
             omitted = len(reference_text) - self.sequential_reference_char_limit
@@ -227,13 +258,80 @@ Any earlier instruction about raw HTML or chapter boundary markers is overridden
 
     def _build_previous_chapter_reference(self, current_chapters_list=None):
         if not self.sequential_mode:
+            # `--mode batch` перетирает sequential_translation из settings-json
+            # ПОСЛЕ него, поэтому режим выключен, а цепочка объявлена. Раньше
+            # здесь молча возвращался None: глава уходила переводиться без опоры
+            # (инцидент 300-й). Отказ — если глава не объявлена стартом цепочки.
+            for item in current_chapters_list or []:
+                cur = self._normalize_chapter_path(item)
+                if not cur or cur in set(self.sequential_chain_starts or []):
+                    continue
+                if self._load_translation_reference(cur):
+                    raise SequentialReferenceMissing(
+                        f"Sequential translation: {cur!r} не старт цепочки, но sequential "
+                        f"выключен (--mode перетёр его после settings-json) — опора не подана. "
+                        f"Перевод без контекста запрещён."
+                    )
+                break
             return None
         previous_chapter = self._previous_chapter_for(current_chapters_list)
         if not previous_chapter:
+            # Без опоры, хотя sequential включён: глава не первая, а предыдущей
+            # нет. Причины — старт пачки с середины (пачка 224-225 при цепочке
+            # от 223) или битый порядок. Легально только начало книги.
+            first_path = next((self._normalize_chapter_path(x)
+                               for x in (current_chapters_list or []) if x), "")
+            order_all = [self._normalize_chapter_path(x) for x in self.sequential_chapter_order
+                         if self._normalize_chapter_path(x)]
+            if first_path and first_path in order_all and order_all.index(first_path) > 0:
+                prev_declared = order_all[order_all.index(first_path) - 1]
+                if self._load_translation_reference(prev_declared):
+                    raise SequentialReferenceMissing(
+                        f"Sequential translation: у главы {first_path!r} объявлена опора "
+                        f"{prev_declared!r}, но sequential выключен (--mode перетёр "
+                        f"sequential_translation из settings-json): опора не подана. "
+                        f"Перевод без контекста запрещён."
+                    )
+            # Опоры нет по определению ТОЛЬКО у начала книги. Раньше легальным
+            # считалось «эта глава объявлена стартом цепочки», а старт задаём мы
+            # же (bookpipe/settings_json) — и ошибка в старте молча обнуляла
+            # контекст: глава 300 ушла без опоры 299, промпт получил заглушку.
+            first = None
+            for item in current_chapters_list or []:
+                norm = self._normalize_chapter_path(item)
+                if norm:
+                    first = norm
+                    break
+            # Отказ — только когда глава объявлена стартом, хотя в порядке цепочки
+            # у неё ЕСТЬ предыдущая глава: её и должны были подать опорой.
+            # Легальны два случая: самое начало книги (order[0]) и старт прогона
+            # с середины книги, когда у предыдущей главы опоры физически нет,
+            # потому что мастер ещё пуст (книга с нуля) — пачка 224-225 при
+            # цепочке от 223. Инцидент: глава 300 стартовала при цепочке от 299
+            # и получила заглушку вместо опоры.
+            order = [self._normalize_chapter_path(x) for x in self.sequential_chapter_order
+                     if self._normalize_chapter_path(x)]
+            # Старт прогона (главы нет в объявленном порядке) — легально: это
+            # первый перевод пачки, опираться физически не на что.
+            if first not in order:
+                return "NO PREVIOUS TRANSLATED CHAPTER AVAILABLE."
+            prev = order[order.index(first) - 1] if order.index(first) > 0 else None
+            if prev is not None and first != order[0]:
+                raise SequentialReferenceMissing(
+                    f"Sequential translation: chapter {first!r} объявлена стартом цепочки, "
+                    f"хотя в книге перед ней идёт {prev!r}: это потеря опоры, а не начало "
+                    f"книги. Перевод без контекста запрещён."
+                )
             return "NO PREVIOUS TRANSLATED CHAPTER AVAILABLE."
         reference_text = self._load_translation_reference(previous_chapter)
         if not reference_text:
-            return f"PREVIOUS TRANSLATED CHAPTER NOT AVAILABLE YET: {previous_chapter}"
+            # Sequential обещал контекст предыдущей главы, а взять его неоткуда:
+            # молча переводить без опоры нельзя — падаем до запроса к модели.
+            raise SequentialReferenceMissing(
+                f"Sequential translation: no reference for previous chapter "
+                f"{previous_chapter!r} (neither project versions nor master EPUB have it). "
+                f"Refusing to translate without the promised context."
+            )
         return reference_text
 
     def _replace_media_with_placeholders(self, html_content, return_maps=False):
@@ -315,7 +413,9 @@ Any earlier instruction about raw HTML or chapter boundary markers is overridden
             self.link_map = link_map
             return str(soup)
 
-    def prepare_for_glossary_generation(self, combined_text: str, settings: dict, task_manager) -> tuple:
+    def prepare_for_glossary_generation(
+        self, combined_text: str, settings: dict, task_manager, *, text_placeholder=None
+    ) -> tuple:
         """
         Готовит промпт для генерации глоссария.
         Динамически собирает примеры ({examples}) в зависимости от языка текста.
@@ -372,13 +472,14 @@ Any earlier instruction about raw HTML or chapter boundary markers is overridden
         prompts_config = api_config.internal_prompts()
         
         mode_instruction_raw = []
-        if include_notes:
-            if is_supplement:
-                mode_instruction_raw = prompts_config.get('glossary_context_simple', DEFAULT_HEADER)
+        if not settings.get('glossary_is_paired', False):
+            if include_notes:
+                if is_supplement:
+                    mode_instruction_raw = prompts_config.get('glossary_context_simple', DEFAULT_HEADER)
+                else:
+                    mode_instruction_raw = prompts_config.get('glossary_context_full_update_mode', DEFAULT_HEADER)
             else:
-                mode_instruction_raw = prompts_config.get('glossary_context_full_update_mode', DEFAULT_HEADER)
-        else:
-            mode_instruction_raw = prompts_config.get('glossary_context_simple', DEFAULT_HEADER)
+                mode_instruction_raw = prompts_config.get('glossary_context_simple', DEFAULT_HEADER)
 
         mode_content = "\n".join(mode_instruction_raw) if isinstance(mode_instruction_raw, list) else str(mode_instruction_raw)
         
@@ -386,8 +487,12 @@ Any earlier instruction about raw HTML or chapter boundary markers is overridden
         # Загружаем базу примеров
         examples_db = prompts_config.get('glossary_output_examples', {})
         
-        # 1. Всегда берем базу
-        selected_examples_list = list(examples_db.get('base', [])) 
+        # Paired extraction must copy the published RU wording; generic synthetic
+        # examples can suggest translations or grammar not present in this book.
+        selected_examples_list = (
+            [] if settings.get('glossary_is_paired', False)
+            else list(examples_db.get('base', []))
+        )
         
         # Детекция языка (берем срез текста)
         sample_text = combined_text[:5000]
@@ -396,33 +501,38 @@ Any earlier instruction about raw HTML or chapter boundary markers is overridden
         found_specific_lang = False
         
         # Китайский (CJK Unified Ideographs)
-        if re.search(r'[\u4e00-\u9fff]', sample_text):
+        if not settings.get('glossary_is_paired', False) and re.search(r'[\u4e00-\u9fff]', sample_text):
             selected_examples_list.extend(examples_db.get('zh', []))
             found_specific_lang = True
             
         # Корейский (Hangul Syllables)
-        if re.search(r'[\uac00-\ud7af]', sample_text):
+        if not settings.get('glossary_is_paired', False) and re.search(r'[\uac00-\ud7af]', sample_text):
             selected_examples_list.extend(examples_db.get('ko', []))
             found_specific_lang = True
             
         # Японский (Hiragana / Katakana)
-        if re.search(r'[\u3040-\u309f\u30a0-\u30ff]', sample_text):
+        if not settings.get('glossary_is_paired', False) and re.search(r'[\u3040-\u309f\u30a0-\u30ff]', sample_text):
             selected_examples_list.extend(examples_db.get('jp', []))
             found_specific_lang = True
 
         # Если не нашли ни китайского, ни корейского, ни японского — добавляем en
-        if not found_specific_lang:
+        if not settings.get('glossary_is_paired', False) and not found_specific_lang:
             selected_examples_list.extend(examples_db.get('en', []))
 
-        # Собираем строку JSON
-        examples_content = "```json\n{\n" + ",\n".join(selected_examples_list) + "\n}\n```"
+        examples_content = (
+            '' if settings.get('glossary_is_paired', False)
+            else "```json\n{\n" + ",\n".join(selected_examples_list) + "\n}\n```"
+        )
 
         # --- 5. СБОРКА ФИНАЛЬНОГО ПРОМПТА ---
         prompt = safe_format(
             prompt_template, 
             mode=mode_content,      
             glossary=glossary_content, 
-            text=combined_text,
+            text=(
+                f'{text_placeholder[0]}{combined_text}{text_placeholder[1]}'
+                if text_placeholder else combined_text
+            ),
             examples=examples_content # <-- Вставляем динамические примеры
         )
 

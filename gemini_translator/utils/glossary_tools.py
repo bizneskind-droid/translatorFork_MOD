@@ -191,6 +191,9 @@ class ContextManager:
             fuzzy_threshold = getattr(self, 'fuzzy_threshold', 90)
             use_jieba = getattr(self, 'use_jieba_for_glossary', True)
             regex_service = getattr(self, 'regex_service', None)
+            if getattr(self, "strict_glossary", False):
+                # Строгий режим: только точные вхождения, без fuzzy/подстрок
+                fuzzy_threshold = 100
 
             glossary_to_use = SmartGlossaryFilter().filter_glossary_for_text(
                 full_glossary=effective_glossary_dict,
@@ -198,7 +201,9 @@ class ContextManager:
                 use_jieba_for_glossary_search=use_jieba,
                 fuzzy_threshold=fuzzy_threshold,
                 similarity_map=self.similarity_map,
-                regex_service=regex_service
+                regex_service=regex_service,
+                # strict_glossary=True: только точные вхождения, без добора вложенных подстрок
+                find_embedded_subterms=False if getattr(self, "strict_glossary", False) else None
             )
 
             original_size = len(self.global_glossary)

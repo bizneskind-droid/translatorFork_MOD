@@ -213,7 +213,7 @@
     "base_url": "https://api.deepseek.com/chat/completions",
     "base_timeout": 1200,
     "is_async": true,
-    "needs_warmup": true,
+    "needs_warmup": false,
     "visible": true,
     "file_suffix": "_translated_dp.html",
     "shared_request_counter": false,
@@ -302,6 +302,25 @@
         ],
         "min_thinking_budget": "high",
         "default_reasoning_effort": "high"
+      },
+      "DeepSeek V4.1 Flash (DPHN)": {
+        "id": "deepseek-ai/DeepSeek-V4.1-Flash",
+        "rpm": 5,
+        "tpm": 50000,
+        "needs_chunking": true,
+        "max_concurrent_requests": 1,
+        "max_output_tokens": 32000,
+        "context_length": 1000000,
+        "deepseek_thinking": "enabled",
+        "thinkingLevel": [
+          "high",
+          "max"
+        ],
+        "min_thinking_budget": "high",
+        "default_reasoning_effort": "high",
+        "base_url": "https://lighthouse.dphn.ai/run/text-v/v1/chat/completions",
+        "thinking_mode": "enabled",
+        "thinking_dialect": "chat_template"
       }
     }
   },
@@ -1320,7 +1339,7 @@
     "is_async": true,
     "needs_warmup": false,
     "visible": true,
-    "file_suffix": "_translated_hm.html",
+    "file_suffix": "_translated_hmgl.html",
     "shared_request_counter": false,
     "models": {
       "Claude Opus 4.8 (Hermes)": {
@@ -1343,7 +1362,7 @@
     "is_async": true,
     "needs_warmup": false,
     "visible": true,
-    "file_suffix": "_translated_hm.html",
+    "file_suffix": "_translated_g61gl.html",
     "shared_request_counter": false,
     "models": {
       "GPT 6.1 Sol (Anthropic)": {
@@ -1500,7 +1519,250 @@
         "max_output_tokens": 32000,
         "context_length": 128000,
         "min_thinking_budget": false
+      },
+      "Claude Opus 5.5 (High)": {
+        "id": "claude-opus-5-5-high",
+        "rpm": 3,
+        "needs_chunking": true,
+        "max_concurrent_requests": 1,
+        "max_output_tokens": 32000,
+        "context_length": 200000,
+        "min_thinking_budget": false
+      },
+      "Gemini 4 Argon (High)": {
+        "id": "gemini-4-argon-high",
+        "rpm": 5,
+        "needs_chunking": true,
+        "max_concurrent_requests": 1,
+        "max_output_tokens": 32000,
+        "context_length": 200000,
+        "min_thinking_budget": false
+      },
+      "Gemini 4 Hydrogen (High)": {
+        "id": "gemini-4-hydrogen-high",
+        "rpm": 5,
+        "needs_chunking": true,
+        "max_concurrent_requests": 1,
+        "max_output_tokens": 32000,
+        "context_length": 200000,
+        "min_thinking_budget": false,
+        "env": {
+          "HOME": "/home/almaz/.agy-homes/shibuya",
+          "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1"
+        }
+      },
+      "Gemini 4 Neon (High)": {
+        "id": "gemini-4-neon-high",
+        "rpm": 5,
+        "needs_chunking": true,
+        "max_concurrent_requests": 1,
+        "max_output_tokens": 32000,
+        "context_length": 200000,
+        "min_thinking_budget": false
       }
     }
+  },
+  "boss": {
+    "display_name": "ReworkBoss (DeepSeek/Qwen/GLM)",
+    "provider": "boss",
+    "handler_class": "OpenRouterApiHandler",
+    "base_url": "https://api.reformboss.com/v1/chat/completions",
+    "base_timeout": 1800,
+    "is_async": true,
+    "needs_warmup": false,
+    "visible": true,
+    "file_suffix": "_translated_boss.html",
+    "shared_request_counter": false,
+    "reset_policy": {
+      "type": "rolling",
+      "duration_hours": 24
+    },
+    "models": {
+      "Qwen 3.8 Max (Boss)": {
+        "id": "qwen3.8-max",
+        "rpm": 20,
+        "needs_chunking": true,
+        "max_concurrent_requests": 2,
+        "max_output_tokens": 32000,
+        "context_length": 200000,
+        "min_thinking_budget": false
+      },
+      "Qwen 3.8 Flash (Boss)": {
+        "id": "qwen3.8-flash",
+        "rpm": 20,
+        "needs_chunking": true,
+        "max_concurrent_requests": 2,
+        "max_output_tokens": 32000,
+        "context_length": 200000,
+        "min_thinking_budget": false
+      },
+      "Qwen Max (Boss)": {
+        "id": "qwen-max",
+        "rpm": 20,
+        "needs_chunking": true,
+        "max_concurrent_requests": 2,
+        "max_output_tokens": 32000,
+        "context_length": 200000,
+        "min_thinking_budget": false
+      },
+      "GLM 5.3 (Boss)": {
+        "id": "glm-5.3",
+        "rpm": 20,
+        "needs_chunking": true,
+        "max_concurrent_requests": 2,
+        "max_output_tokens": 32000,
+        "context_length": 200000,
+        "min_thinking_budget": false
+      },
+      "Kimi K3 (Boss)": {
+        "id": "kimi-k3",
+        "rpm": 20,
+        "needs_chunking": true,
+        "max_concurrent_requests": 2,
+        "max_output_tokens": 32000,
+        "context_length": 200000,
+        "min_thinking_budget": false
+      },
+      "DeepSeek V4.1 Flash (Boss)": {
+        "id": "deepseek-v4.1-flash-1017",
+        "rpm": 20,
+        "needs_chunking": true,
+        "max_concurrent_requests": 2,
+        "max_output_tokens": 32000,
+        "context_length": 200000,
+        "min_thinking_budget": false
+      },
+      "DeepSeek V4.1 Flash (DPHN)": {
+        "id": "deepseek-ai/DeepSeek-V4.1-Flash",
+        "rpm": 20,
+        "needs_chunking": true,
+        "max_concurrent_requests": 2,
+        "max_output_tokens": 32000,
+        "context_length": 1000000,
+        "min_thinking_budget": false,
+        "reasoning_effort": "none",
+        "timeout_expand_sec": 900,
+        "base_url": "https://lighthouse.dphn.ai/run/text-v/v1/chat/completions",
+        "thinking_mode": "enabled"
+      },
+      "DeepSeek V4 Pro (Boss)": {
+        "id": "deepseek-v4-pro",
+        "rpm": 20,
+        "needs_chunking": true,
+        "max_concurrent_requests": 2,
+        "max_output_tokens": 32000,
+        "context_length": 200000,
+        "min_thinking_budget": false
+      },
+      "DeepSeek V4 Flash (Boss)": {
+        "id": "deepseek-ai/DeepSeek-V4-Flash-0731",
+        "rpm": 20,
+        "needs_chunking": true,
+        "max_concurrent_requests": 2,
+        "max_output_tokens": 32000,
+        "context_length": 200000,
+        "min_thinking_budget": false
+      },
+      "DeepSeek V4.1 Flash 1017 (Boss)": {
+        "id": "deepseek-v4.1-flash-1017",
+        "rpm": 20,
+        "needs_chunking": true,
+        "max_concurrent_requests": 2,
+        "max_output_tokens": 32000,
+        "context_length": 200000,
+        "min_thinking_budget": false
+      }
+    }
+  },
+  "tokenharbor": {
+    "display_name": "TokenHarbor",
+    "provider": "tokenharbor",
+    "handler_class": "OpenRouterApiHandler",
+    "base_url": "http://127.0.0.1:8796/v1/chat/completions",
+    "base_timeout": 1800,
+    "is_async": true,
+    "needs_warmup": false,
+    "visible": true,
+    "file_suffix": "_translated_th.html",
+    "shared_request_counter": false,
+    "reset_policy": {
+      "type": "rolling",
+      "duration_hours": 24
+    },
+    "models": {
+      "DeepSeek V4.1 Flash (TH)": {
+        "id": "deepseek-v4.1-flash:free",
+        "rpm": 20,
+        "needs_chunking": true,
+        "max_concurrent_requests": 2,
+        "max_output_tokens": 32000,
+        "context_length": 200000,
+        "min_thinking_budget": false
+      },
+      "DeepSeek V4 Flash (TH)": {
+        "id": "deepseek-v4-flash:free",
+        "rpm": 20,
+        "needs_chunking": true,
+        "max_concurrent_requests": 2,
+        "max_output_tokens": 32000,
+        "context_length": 200000,
+        "min_thinking_budget": false
+      },
+      "Gemini 4 Neon (TH)": {
+        "id": "gemini-4-neon",
+        "rpm": 20,
+        "needs_chunking": true,
+        "max_concurrent_requests": 2,
+        "max_output_tokens": 32000,
+        "context_length": 200000,
+        "min_thinking_budget": false
+      },
+      "Gemini 4 Hydrogen (TH)": {
+        "id": "gemini-4-hydrogen",
+        "rpm": 20,
+        "needs_chunking": true,
+        "max_concurrent_requests": 2,
+        "max_output_tokens": 32000,
+        "context_length": 200000,
+        "min_thinking_budget": false
+      },
+      "Gemini 4 Carbon (TH)": {
+        "id": "gemini-4-carbon",
+        "rpm": 20,
+        "needs_chunking": true,
+        "max_concurrent_requests": 2,
+        "max_output_tokens": 32000,
+        "context_length": 200000,
+        "min_thinking_budget": false
+      },
+      "Kimi K3 (TH)": {
+        "id": "kimi-k3",
+        "rpm": 20,
+        "needs_chunking": true,
+        "max_concurrent_requests": 2,
+        "max_output_tokens": 32000,
+        "context_length": 200000,
+        "min_thinking_budget": false
+      },
+      "Claude Opus 5.5 (TH)": {
+        "id": "claude-opus-5.5",
+        "rpm": 10,
+        "needs_chunking": true,
+        "max_concurrent_requests": 1,
+        "max_output_tokens": 32000,
+        "context_length": 200000,
+        "min_thinking_budget": false
+      },
+      "DeepSeek V4.1 Flash 1017 (TH)": {
+        "id": "deepseek-v4.1-flash-1017",
+        "rpm": 20,
+        "needs_chunking": true,
+        "max_concurrent_requests": 2,
+        "max_output_tokens": 32000,
+        "context_length": 200000,
+        "min_thinking_budget": false
+      }
+    },
+    "_comment_th_pool": "base_url ведёт на локальный пул ключей (tokenharbor-key-pool, 127.0.0.1:8796): при исчерпании free-окна одного аккаунта запрос уходит следующим ключом"
   }
 }

@@ -11,6 +11,11 @@ Use the reference only for:
 - continuity of Russian voice, register, punctuation, dialogue rhythm, and typographic habits;
 - resolving ambiguous references in the current chapter.
 
+MANDATORY NAME RULE: every proper name that appears in the reference chapter is reproduced
+character-by-character exactly as the reference spells it, in every case form. A different
+spelling of the same source name is a translation error, not a stylistic choice. The glossary
+does not override the reference for a name it does not contain; the reference wins.
+
 Strictly forbidden:
 - do not translate or rewrite the reference chapter;
 - do not summarize the reference chapter;
@@ -43,6 +48,9 @@ The glossary is the primary authority for fixed terms and gender consistency.
 - **Заголовок главы** — `Глава N: «Название»`; в `<title>`, `<h1>` и `toc.ncx` одинаково.
 - **Термины, которых нет в глоссарии**, переводи по первому появлению и держи их до конца главы
   одинаково; не придумывай синонимы ради разнообразия. Остальное — верни в глоссарий отдельно.
+- **Корень «циклопи-» запрещён** в любой форме: по-русски это «принадлежащий Циклопу».
+  Пиши «исполинский», «колоссальный», «гигантский» (крепость, механизм, размеры, тело,
+  оружие, кратер, мегаполис). «Энциклопедия», «энциклопедические» — норма, не трогай.
 
 ## 5. STYLE AND TYPOGRAPHY
 Use literary Russian, not line-by-line calque. Preserve all facts, physical actions, sensory details, emotional nuance, and narrative volume.
@@ -62,6 +70,16 @@ Formatting examples:
 
 ## 6. HTML CONTRACT
 Preserve tags, comments, attributes, ids, classes, styles, media placeholders, and document order unless paragraph restructuring is required for natural Russian syntax. Translate visible text only.
+
+## 6a. COMPLETENESS — EVERY SENTENCE MUST BE TRANSLATED
+Paragraph restructuring is allowed; leaving source text untranslated is not.
+
+- Every source paragraph, sentence, and fragment of visible text must appear in Russian prose.
+- Never leave a Chinese character, word, sentence, name, or status line in the output. A name that has no established form is transliterated, then registered in `NEW_TERMS` (section 8).
+- Never drop a paragraph because it looks repetitive, list-like, numeric, or unimportant. Never resolve a missing segment by copying the source.
+- Merging two short paragraphs into one Russian paragraph is allowed; skipping content is not. Russian volume must cover the whole source.
+- If a fragment is untranslatable as prose (a stat block, a skill message), render its structure faithfully in Russian.
+- Before returning, reread the source once and check that no chunk of it is absent from the output.
 
 If the source is structured JSON, preserve every key and array/object structure exactly and translate only text-bearing values.
 

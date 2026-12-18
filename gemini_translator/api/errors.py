@@ -11,6 +11,9 @@ class ErrorType(Enum):
     CANCEL = auto()
     CONTENT_FILTER = auto() 
     PARTIAL_GENERATION = auto()
+    # Нет опоры предыдущей главы в sequential-режиме: НЕ повторять и НЕ резать
+    # на чанки — любой повтор снова переведёт главу вслепую.
+    SEQUENTIAL_REFERENCE_MISSING = auto()
 
 class WorkerAction(Enum):
     RETRY_NON_COUNTABLE = auto()

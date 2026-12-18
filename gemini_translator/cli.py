@@ -467,10 +467,11 @@ def build_session_settings(settings_manager, project_manager, chapters: list[str
     return settings
 
 
-def build_task_plan(epub_path: str, chapters: list[str], settings: dict, project_manager=None) -> TaskPlan:
+def build_task_plan(epub_path: str, chapters: list[str], settings: dict, project_manager=None, *, sizes=None) -> TaskPlan:
     from .utils.glossary_tools import TaskPreparer
 
-    sizes = _chapter_sizes(epub_path, chapters, project_manager)
+    if sizes is None:
+        sizes = _chapter_sizes(epub_path, chapters, project_manager)
     preparer = TaskPreparer(settings, sizes)
     if settings.get("sequential_translation"):
         chapter_chains = _build_sequential_chapter_chains(
@@ -1123,41 +1124,74 @@ def command_glossary(args) -> dict:
     the same GlossaryBatchProcessor, prompt builder and SQLite store the GUI
     uses. The CLI only had no entry point for it.
     """
+    translation = _abs_path(getattr(args, 'translation_epub', None))
+    dry_run = getattr(args, 'dry_run', False)
+    if not translation and (dry_run or getattr(args, 'translation_task_file', None)):
+        raise CliError('--dry-run and --translation-task-file require --translation-epub')
+    project_folder = _abs_path(args.project)
+    epub_path = _abs_path(args.epub)
+    pairs = None
+    report = {}
+    if translation:
+        from .glossary_pairs import numbered_chapters, prepare_pairs, translation_prompt
+        if args.mode not in ('single', 'batch', 'saved') or args.merge_mode != 'supplement':
+            raise CliError('Paired glossary requires single/batch and supplement')
+        # In paired mode the second EPUB determines which translations exist.
+        selected = select_chapters(epub_path, mode='all', patterns=args.chapter or [])
+        chapters = numbered_chapters(selected)[max(0, args.offset or 0):]
+        if args.limit is not None:
+            chapters = chapters[:max(0, args.limit)]
+        pairs = prepare_pairs(epub_path, chapters, translation, get_epub_chapters(translation))
+        chapters = list(pairs.members)
+        report = pairs.report()
+        if not chapters:
+            return dict(report, ok=False, status='no_pairs', error='Нет пар оригинал + перевод')
+        gen_prompt = translation_prompt(args.glossary_prompt_file,
+                                        False if getattr(args, 'no_admission_file', False) else args.admission_file,
+                                        args.translation_task_file)
+        report['prompt_chars'] = len(gen_prompt)
+        if args.export_to:
+            target = Path(_abs_path(args.export_to))
+            if target.exists():
+                if not isinstance(_load_json_file(target), (list, dict)):
+                    raise CliError('Invalid registry format')
+                if not args.glossary:
+                    args.glossary = str(target)
+            elif not dry_run:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with target.open('x', encoding='utf-8') as handle:
+                    handle.write('{}\n')
+        paired_settings = dict(file_path=epub_path, use_batching=args.mode == 'batch',
+                               sequential_translation=False, chunking=False,
+                               task_size_limit=args.task_size or 20000)
+        plan = build_task_plan(epub_path, chapters, paired_settings, sizes=pairs.sizes)
+        if dry_run:
+            return dict(report, ok=True, status='planned', tasks=len(plan.payloads), plan=plan.summary)
+
     runtime = HeadlessRuntime()
     app = runtime.bootstrap(include_engine=True)
     try:
-        project_folder = _abs_path(args.project)
-        epub_path = _abs_path(args.epub)
         pm = _project_manager(project_folder)
-        chapters = select_chapters(
-            epub_path,
-            pm,
-            mode=args.chapters,
-            patterns=args.chapter or [],
-            offset=args.offset,
-            limit=args.limit,
-        )
-        if not chapters:
-            runtime.shutdown()
-            return {"ok": True, "status": "no_chapters", "epub": epub_path}
-
+        if not pairs:
+            chapters = select_chapters(epub_path, pm, mode=args.chapters, patterns=args.chapter or [],
+                                       offset=args.offset, limit=args.limit)
+            if not chapters:
+                runtime.shutdown()
+                return {"ok": True, "status": "no_chapters", "epub": epub_path}
         settings = build_session_settings(app.settings_manager, pm, chapters, args)
-
-        # Glossary generation prompt: the dedicated generator prompt, not the
-        # translation prompt. --prompt-file would have been consumed as the
-        # translation prompt by build_session_settings, so read it separately.
-        gen_prompt = _load_text_file(getattr(args, "glossary_prompt_file", None))
-        if gen_prompt is None:
-            api_config = _ensure_api_config_initialized()
-            gen_prompt = api_config.default_glossary_prompt()
-        if not gen_prompt:
-            raise CliError("No glossary generation prompt available.")
-
-        # Conservative gate appended last so it overrides earlier encouragement
-        # to produce entries.
-        admission = _load_text_file(getattr(args, "admission_file", None))
-        if admission:
-            gen_prompt = f"{gen_prompt.rstrip()}\n\n{admission.strip()}\n"
+        if pairs:
+            settings.update(paired_settings, glossary_translation_epub=translation,
+                            glossary_translation_members=pairs.members)
+        else:
+            gen_prompt = _load_text_file(getattr(args, 'glossary_prompt_file', None))
+            if gen_prompt is None:
+                gen_prompt = _ensure_api_config_initialized().default_glossary_prompt()
+            if not gen_prompt:
+                raise CliError('No glossary generation prompt available.')
+            admission = _load_text_file(getattr(args, 'admission_file', None))
+            if admission:
+                gen_prompt = f"{gen_prompt.rstrip()}\n\n{admission.strip()}\n"
+            plan = build_task_plan(epub_path, chapters, settings, pm)
 
         merge_mode = args.merge_mode or "supplement"
         settings.update({
@@ -1169,7 +1203,6 @@ def command_glossary(args) -> dict:
             "send_notes_in_sequence": True,
         })
 
-        plan = build_task_plan(epub_path, chapters, settings, pm)
         if not plan.payloads:
             runtime.shutdown()
             return {"ok": True, "status": "no_tasks", "epub": epub_path,
@@ -1269,6 +1302,15 @@ def command_glossary(args) -> dict:
         }
 
         export_to = getattr(args, "export_to", None)
+        if pairs:
+            payload.update(report)
+            queue = result['queue']
+            if (not payload['ok'] or 'glossary_read_error' in result or
+                    queue.get('completed', 0) < len(glossary_tasks) or
+                    any(queue.get(k) for k in ('failed', 'pending', 'held', 'in_progress'))):
+                runtime.shutdown()
+                return dict(payload, ok=False, status='incomplete',
+                            error=result.get('glossary_read_error') or result.get('reason') or 'Incomplete queue')
         if export_to and accepted:
             payload["export"] = _merge_into_authoritative(_abs_path(export_to), accepted)
         elif export_to:
@@ -1353,7 +1395,7 @@ def command_review(args) -> dict:
             api_config, provider_id, saved_settings, args.model
         )
         provider_conf = api_config.api_providers().get(provider_id) or {}
-        endpoint = review_mod.resolve_endpoint(provider_id, provider_conf)
+        endpoint = review_mod.resolve_endpoint(provider_id, provider_conf, model_config)
         anthropic_transport = review_mod.is_anthropic_provider(
             provider_id, provider_conf, endpoint
         )
@@ -1367,10 +1409,12 @@ def command_review(args) -> dict:
 
         suffix = _resolve_build_suffix(args) or provider_conf.get("file_suffix")
 
-        # Пакет глав: --chapter-package N склеивает N соседних глав в ОДИН
-        # запрос (как translate --mode batch), потом результат режется по
-        # границе глав. Без флага — по одной, как раньше.
-        pkg = int(getattr(args, "chapter_package", 0) or 0)
+        # chapter-package: ровно N глав в один запрос. У пакетного review в движке
+        # есть свой предел — сумма (оригинал + перевод) ≤ max_chars=45000 (review.py);
+        # при выросших главах фикс N даёт package_too_large на всех провайдерах
+        # (929–930: 45682 на двух главах). Поэтому bookpipe режет пару по объёму
+        # заранее и зовёт стадию дважды по одной главе; обходного порога здесь нет.
+        pkg = max(1, int(getattr(args, "chapter_package", 0) or 0))
         if pkg > 1 and args.chapters == "translated":
             # "translated" отбирает главы по любой версии — пакет собираем только
             # из СОСЕДНИХ номеров, иначе в один запрос попадут дыры из прошлых глав.
@@ -1561,6 +1605,41 @@ def command_pipeline(args) -> dict:
     retry_model = getattr(args, "retry_model", None) or ("Gemini 3.8 Flash (Medium)" if provider == "agy" and "High" in str(model) else None)
     fallback_p = getattr(args, "fallback_provider", None) or "agentrouter"
     fallback_m = getattr(args, "fallback_model", None) or "DeepSeek V4 Flash (AR)"
+    # Цепочка резерва для TRANSLATE: (provider, model) в порядке попыток.
+    # По умолчанию — ровно одна ступень (fallback_p/fallback_m), как раньше;
+    # --fallback-chain "boss:DeepSeek V4.1 Flash (Boss),dphn:DeepSeek V4.1 Flash (DPHN)"
+    # задаёт несколько ступеней, которые перебираются по порядку.
+    # Ступень вида "model:Ключ из api_providers.json" (без провайдера впереди)
+    # — это модель-режим чужого провайдера: провайдер, ключ и base_url ищутся
+    # по имени модели, поэтому секции dphn в конфиге больше не нужно.
+    import json as _json
+    _cfg_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                             "config", "api_providers.json")
+    _providers_cfg = _json.load(open(_cfg_path, encoding="utf-8")) \
+        if os.path.isfile(_cfg_path) else {}
+
+    def _resolve_model_provider(model_name):
+        for pname, pcfg in _providers_cfg.items():
+            if model_name in ((pcfg or {}).get("models") or {}):
+                return pname
+        return None
+
+    fb_chain = []
+    for item in (getattr(args, "fallback_chain", None) or "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        p, sep, m = item.partition(":")
+        if not sep:
+            p, m = "", p
+        p, m = p.strip(), m.strip()
+        if not p:
+            p = _resolve_model_provider(m)
+            if not p:
+                raise CliError(f"unknown provider for model '{m}' in --fallback-chain")
+        fb_chain.append((p, m or fallback_m))
+    if not fb_chain:
+        fb_chain = [(fallback_p, fallback_m)]
     rev_provider = getattr(args, "review_provider", None) or provider
     rev_model = getattr(args, "review_model", None) or ("Gemini 3.8 Flash (High)" if rev_provider == "agy" else (model if rev_provider == provider else "DeepSeek V4 Flash (AR)"))
     glossary = getattr(args, "glossary", None) or "/home/almaz/projects/hundred-reigns/glossary/glossary.json"
@@ -1570,6 +1649,9 @@ def command_pipeline(args) -> dict:
     realign_prompt_file = getattr(args, "realign_prompt_file", None) or "config/hundred_reigns_realign_prompt.txt"
     timeout_sec = getattr(args, "timeout", None) or 600
     retries = getattr(args, "retries", None) or 2
+    primary_chain = [(provider, model)]
+    if retry_model and retry_model != model:
+        primary_chain.append((provider, retry_model))
 
     print("=" * 50)
     print(f"СТАРТ КОНВЕЙЕРА: Глава {ch_num} ({provider} / {model})")
@@ -1625,87 +1707,79 @@ def command_pipeline(args) -> dict:
         primary_ok = False
         trans_log = f"/tmp/hr{ch_num}-translate.log"
 
-        for attempt in range(1, retries + 1):
-            cur_model = retry_model if (attempt > 1 and retry_model) else model
-            cur_plan_cmd = [
+        def _mk_cmds(prov, mdl):
+            plan_cmd = [
                 sys.executable, cli_script, "--compact", "plan",
                 "--epub", epub_path, "--project", project_folder,
-                "--chapter", ch_file, "--provider", provider,
-                "--model", cur_model, "--api-key", "DUMMY",
+                "--chapter", ch_file, "--provider", prov,
+                "--model", mdl, "--api-key", "DUMMY",
                 "--glossary", glossary, "--prompt-file", prompt_file,
                 "--mode", "batch", "--task-size", "13000"
             ]
-            cur_trans_cmd = [
+            trans_cmd = [
                 sys.executable, cli_script, "--compact", "translate",
                 "--epub", epub_path, "--project", project_folder,
-                "--chapter", ch_file, "--provider", provider,
-                "--model", cur_model, "--api-key", "DUMMY",
+                "--chapter", ch_file, "--provider", prov,
+                "--model", mdl, "--api-key", "DUMMY",
                 "--glossary", glossary, "--prompt-file", prompt_file,
                 "--mode", "batch", "--task-size", "13000",
                 "--timeout", str(timeout_sec), "--verbose"
             ]
-            if attempt > 1:
-                print(f"  [translate] Повторная попытка {attempt}/{retries} ({provider} / {cur_model})...")
-                shutil.rmtree(project_folder, ignore_errors=True)
-                os.makedirs(project_folder, exist_ok=True)
-                rc_plan, out_plan = run_sub_cmd(cur_plan_cmd, f"/tmp/hr{ch_num}-plan.log")
+            return plan_cmd, trans_cmd
+
+        def _has_output():
+            return any(
+                os.path.isfile(g) and os.path.getsize(g) > 0
+                for g in glob.glob(os.path.join(project_folder, "EPUB", f"{ch_stem}_translated_*.html"))
+            )
+
+        # Единая цепочка попыток: primary -> retry_model (обычно agy Medium)
+        # -> ступени фолбэка (boss DeepSeek -> dphn ...). Порядок задан
+        # primary_chain + fb_chain и НЕ перемешивается.
+        attempt_chain = []
+        for p_, m_ in primary_chain:
+            attempt_chain.append((p_, m_, False))
+        for p_, m_ in fb_chain:
+            attempt_chain.append((p_, m_, True))
+
+        translated_by = None
+        chain_errors = []
+        for idx, (prov, mdl, is_fb) in enumerate(attempt_chain):
+            tag = "попытка"
+            if is_fb:
+                print(f"  [FALLBACK] ступень {idx + 1}/{len(attempt_chain)}: {prov} / {mdl}...")
+            else:
+                print(f"  [translate] {tag}: {prov} / {mdl}...")
+            if not is_fb:
+                _plan_cmd, _trans_cmd = _mk_cmds(prov, mdl)
+                print("  Планирование (plan)...")
+                rc_plan, out_plan = run_sub_cmd(_plan_cmd, f"/tmp/hr{ch_num}-plan.log")
                 if rc_plan != 0:
                     print(f"  [ОШИБКА] Этап PLAN упал: {out_plan[-300:]}")
+                    chain_errors.append(f"{prov}/{mdl}: PLAN rc={rc_plan}")
                     continue
             else:
-                print("  Планирование (plan)...")
-                rc_plan, out_plan = run_sub_cmd(cur_plan_cmd, f"/tmp/hr{ch_num}-plan.log")
-                if rc_plan != 0:
-                    print(f"  [ОШИБКА] Этап PLAN упал: {out_plan[-300:]}")
-                    raise CliError(f"PLAN failed: {out_plan[-300:]}")
-                print("  Перевод (translate)...")
-                print(f"  [translate] Попытка 1/{retries} ({provider} / {cur_model})...")
-
-            rc, out = run_sub_cmd(cur_trans_cmd, trans_log)
-            has_primary_output = any(
-                os.path.isfile(f) and os.path.getsize(f) > 0
-                for f in glob.glob(os.path.join(project_folder, "EPUB", f"{ch_stem}_translated_*.html"))
-            )
+                shutil.rmtree(project_folder, ignore_errors=True)
+                os.makedirs(project_folder, exist_ok=True)
+                _plan_cmd, _trans_cmd = _mk_cmds(prov, mdl)
+                run_sub_cmd(_plan_cmd, f"/tmp/hr{ch_num}-plan-fb.log")
+            trans_log = f"/tmp/hr{ch_num}-translate-{prov}.log"
+            rc, out = run_sub_cmd(_trans_cmd, trans_log)
+            ok_out = _has_output()
             is_safety = any(k in out.lower() for k in (
                 "contentfiltererror", "safety", "content policy", "filter", "blocked", "0 tokens", "пустой ответ",
                 "фильтр", "блокировк", "политик", "безопасност", "заблокирован"
             ))
-            if rc == 0 and not is_safety and has_primary_output:
-                primary_ok = True
+            if rc == 0 and ok_out and not is_safety:
+                translated_by = f"{prov} / {mdl}"
                 break
-            print(f"  [translate] Сбой попытки {attempt} (safety={is_safety}, rc={rc}, output={has_primary_output})")
-            if is_safety:
-                print(f"  [translate] Обнаружена блокировка safety policy, повтор {provider} пропущен.")
-                break
-            time.sleep(3)
-
-        if not primary_ok:
-            print(f"  [FALLBACK] Сбой всех попыток {provider}. Переключаемся на {fallback_p} ({fallback_m})...")
-            shutil.rmtree(project_folder, ignore_errors=True)
-            os.makedirs(project_folder, exist_ok=True)
-
-            fb_plan_cmd = [
-                sys.executable, cli_script, "--compact", "plan",
-                "--epub", epub_path, "--project", project_folder,
-                "--chapter", ch_file, "--provider", fallback_p,
-                "--model", fallback_m, "--api-key", "DUMMY",
-                "--glossary", glossary, "--prompt-file", prompt_file,
-                "--mode", "batch", "--task-size", "13000"
-            ]
-            run_sub_cmd(fb_plan_cmd, f"/tmp/hr{ch_num}-plan-fb.log")
-
-            fb_trans_cmd = [
-                sys.executable, cli_script, "--compact", "translate",
-                "--epub", epub_path, "--project", project_folder,
-                "--chapter", ch_file, "--provider", fallback_p,
-                "--model", fallback_m, "--api-key", "DUMMY",
-                "--glossary", glossary, "--prompt-file", prompt_file,
-                "--mode", "batch", "--task-size", "13000",
-                "--timeout", str(timeout_sec), "--verbose"
-            ]
-            rc, out = run_sub_cmd(fb_trans_cmd, trans_log)
-            if rc != 0:
-                raise CliError(f"Fallback translation via {fallback_p} failed: {out[-300:]}")
+            print(f"  [translate] сбой ступени {prov} / {mdl} (safety={is_safety}, rc={rc}, output={ok_out})")
+            chain_errors.append(f"{prov}/{mdl}: rc={rc} safety={is_safety} out={ok_out}")
+            if is_fb:
+                continue
+        if not translated_by:
+            raise CliError("Ни одна ступень перевода не сработала: " + "; ".join(chain_errors))
+        print(f"  [translate] перевод готов ({translated_by})")
 
         for f in glob.glob(os.path.join(project_folder, "EPUB", f"{ch_stem}_translated_*.html")):
             if os.path.isfile(f) and os.path.getsize(f) > 0:
@@ -1763,6 +1837,13 @@ def command_pipeline(args) -> dict:
         max_stage_attempts = 4 if fallback_p else 3
         for attempt in range(1, max_stage_attempts + 1):
             print(f"  [{name}] попытка {attempt}/{max_stage_attempts} ({stage_provider} / {stage_model})...")
+            # Пер-попыточный лог: run_sub_cmd открывает файл в режиме "w", поэтому
+            # общий log_p затирал вывод предыдущих попыток и разбор провала был
+            # невозможен (результат попытки 1 терялся после старта попытки 2).
+            attempt_log_p = log_p
+            if log_p:
+                root, ext = os.path.splitext(log_p)
+                attempt_log_p = f"{root}-{name}-a{attempt}{ext or '.log'}"
             cmd = [
                 sys.executable, cli_script, "--compact", "review",
                 "--epub", epub_path, "--project", prj_dir,
@@ -1773,12 +1854,17 @@ def command_pipeline(args) -> dict:
             ]
             if apply_flag:
                 cmd.append("--apply")
-            rc, out = run_sub_cmd(cmd, log_p)
+            rc, out = run_sub_cmd(cmd, attempt_log_p)
             expected_out = os.path.join(prj_dir, "EPUB", f"{ch_stem}_translated_ar.html" if apply_flag else f"{ch_stem}_translated_ar_reviewed.html")
             if os.path.isfile(expected_out) and os.path.getsize(expected_out) > 0 and '"ok": true' in out:
                 print(f"  [{name}] успешно -> {expected_out}")
                 return expected_out
-            if stage_provider != fallback_p:
+            # Раньше здесь стояло `if stage_provider != fallback_p:` и при
+            # fallback_p == agy (как сейчас, чтобы обойти мёртвые agentrouter/boss)
+            # блок не выполнялся вообще: High никогда не снижался до Medium и все
+            # попытки молча жгли по 200 с на той же модели. Деградация теперь
+            # считается всегда, а решение о смене провайдера принимается внутри.
+            if True:
                 is_safety = any(k in out.lower() for k in (
                     "contentfiltererror", "safety", "content policy", "filter", "blocked", "0 tokens", "пустой ответ"
                 ))
@@ -1788,7 +1874,9 @@ def command_pipeline(args) -> dict:
                 is_silent = ("silent_model" in out) or ("не выдал ни одного символа" in out)
                 # Молчание снижает только agy/High -> Medium (ветка ниже), а не
                 # уводит сразу на чужой провайдер.
-                if is_safety or (attempt >= 2 and not (stage_provider == "agy" and "High" in str(stage_model))):
+                can_fallback = bool(fallback_p) and (fallback_p != stage_provider or fallback_m != stage_model)
+                if is_safety or (attempt >= max_stage_attempts and can_fallback) or (
+                        attempt >= 2 and can_fallback and not (stage_provider == "agy" and "High" in str(stage_model))):
                     reason = ("safety filter" if is_safety else
                               "модель молчит" if is_silent else "исчерпаны попытки Gemini")
                     print(f"  [{name}] сбой {stage_provider} ({reason}), переключаемся на fallback {fallback_p} ({fallback_m})...")
@@ -1970,11 +2058,27 @@ def build_parser() -> argparse.ArgumentParser:
                          help="Print the exact prompt and the model reply (stderr) for debugging.")
     realign.set_defaults(func=command_realign)
 
+    regrid = subparsers.add_parser(
+        "regrid", help="Restore the <p> grid of stage files to their input's grid (no model call).")
+    regrid.add_argument("--project", required=True,
+                        help="Stage project folder, e.g. <book>/stages/g303-303/review.")
+    regrid.add_argument("--input-dir",
+                        help="Where the stage input lives (default: <project>/prereview_backups).")
+    regrid.add_argument("--suffix", help="Filter stage files by name substring (e.g. _tokenharbor).")
+    regrid.add_argument("--chapter", action="append", help="Chapter glob/substr filter. Can be repeated.")
+    regrid.add_argument("--apply", action="store_true",
+                        help="Write the repaired grid over the stage file (keeps a regrid_backups copy).")
+    regrid.set_defaults(func=command_regrid)
+
     glossary = subparsers.add_parser("glossary", help="Extract new glossary terms from chapters using the program's glossary engine, and optionally supplement the authoritative glossary file.")
     _add_common_project_args(glossary)
     _add_common_run_args(glossary)
+    glossary.add_argument('--translation-epub', help='Extract literal terms from a parallel Russian EPUB. Select by source --chapter, ignoring project history.')
+    glossary.add_argument('--translation-task-file', help='Override the paired glossary task instructions.')
+    glossary.add_argument('--dry-run', action='store_true', help='Plan paired tasks without model calls or writes.')
     glossary.add_argument("--glossary-prompt-file", help="Glossary generation prompt (defaults to config/default_glossary_prompt.txt). This is NOT the translation prompt.")
     glossary.add_argument("--admission-file", help="Extra gatekeeping block appended to the generation prompt so terms are added only as a last resort (e.g. config/glossary_admission_threshold.txt).")
+    glossary.add_argument("--no-admission-file", action="store_true", help="Do not append the default paired-generation admission threshold.")
     glossary.add_argument("--merge-mode", choices=["supplement", "update", "accumulate"], default="supplement", help="supplement (default): existing entries always win, only genuinely new terms are kept.")
     glossary.add_argument("--new-terms-limit", type=int, default=0, help="Hard cap on new terms per task; 0 disables the cap.")
     glossary.add_argument("--export-to", help="Authoritative glossary JSON to supplement with the new terms (a timestamped .bak is written first). Without this flag nothing outside the project folder is touched.")
@@ -2159,6 +2263,10 @@ def build_parser() -> argparse.ArgumentParser:
     pipeline.add_argument("--fallback-provider", default="agentrouter", help="Fallback provider when primary fails.")
     pipeline.add_argument("--fallback-model", default="DeepSeek V4 Flash (AR)", help="Fallback model.")
     pipeline.add_argument("--retry-model", default=None, help="Model for retry attempts before fallback (e.g. Gemini 3.8 Flash (Medium)).")
+    pipeline.add_argument("--fallback-chain", default=None,
+                          help="Ordered fallback steps for translate, comma-separated provider:model "
+                               "(e.g. 'boss:DeepSeek V4.1 Flash (Boss),dphn:DeepSeek V4.1 Flash (DPHN)'). "
+                               "Overrides single --fallback-provider/--fallback-model.")
     pipeline.add_argument("--review-provider", default=None, help="Provider for review/polish (defaults to primary provider).")
     pipeline.add_argument("--review-model", default=None, help="Model for review/polish (defaults to primary model).")
     pipeline.add_argument("--review-prompt-file", default="config/hundred_reigns_review_prompt.txt", help="Review prompt file.")
@@ -2210,7 +2318,7 @@ def command_realign(args) -> dict:
             api_config, provider_id, saved_settings, args.model
         )
         provider_conf = api_config.api_providers().get(provider_id) or {}
-        endpoint = review_mod.resolve_endpoint(provider_id, provider_conf)
+        endpoint = review_mod.resolve_endpoint(provider_id, provider_conf, model_config)
         anthropic_transport = review_mod.is_anthropic_provider(
             provider_id, provider_conf, endpoint
         )
@@ -2270,6 +2378,75 @@ def command_realign(args) -> dict:
                 "model": model_id, "apply": bool(args.apply), "results": results}
     finally:
         runtime.shutdown()
+
+
+def command_regrid(args) -> dict:
+    """Отдельная стадия: привести сетку `<p>` файлов стадии к сетке их входа.
+
+    Модель не вызывается и API-ключи не нужны. Вход стадии — тот же файл ДО
+    правки моделью: `prereview_backups/<имя>.orig` (его кладёт `review --apply`),
+    либо каталог из `--input-dir`. Ответ модели не выбрасывается: границы
+    абзацев входа переносятся на него, текст ответа остаётся байт-в-байт
+    прежним (это и есть приёмка — иначе правка отклоняется).
+
+    Зачем отдельной стадией: упавшая по `paragraph_mismatch` стадия теряет ответ
+    целиком, и до этой правки единственным лечением был повтор или смена
+    провайдера. Здесь сетку можно починить по уже лежащим файлам — в том числе
+    задним числом.
+    """
+    from . import regrid as regrid_mod
+
+    project = _abs_path(args.project)
+    epub_dir = os.path.join(project, "EPUB")
+    if not os.path.isdir(epub_dir):
+        raise CliError(f"нет каталога EPUB в {project}")
+    input_dir = _abs_path(args.input_dir) if args.input_dir else os.path.join(
+        project, "prereview_backups")
+    if not os.path.isdir(input_dir):
+        raise CliError(f"нет каталога входа стадии: {input_dir}")
+
+    files = []
+    for name in sorted(os.listdir(epub_dir)):
+        if not re.match(r"chapter_\d+_translated_.*\.(html|xhtml)$", name):
+            continue
+        if args.suffix and args.suffix not in name:
+            continue
+        if args.chapter and not any(pat in name for pat in args.chapter):
+            continue
+        files.append(name)
+    if not files:
+        raise CliError(f"в {epub_dir} нет файлов стадии под фильтр")
+
+    backup_dir = os.path.join(project, "regrid_backups")
+    results = []
+    for name in files:
+        out_path = os.path.join(epub_dir, name)
+        in_path = None
+        for cand in (os.path.join(input_dir, name), os.path.join(input_dir, name + ".orig")):
+            if os.path.isfile(cand) and os.path.getsize(cand) > 0:
+                in_path = cand
+                break
+        if in_path is None:
+            results.append({"file": name, "ok": False, "status": "no_input",
+                            "input_dir": input_dir})
+            continue
+        out_html = Path(out_path).read_text(encoding="utf-8")
+        in_html = Path(in_path).read_text(encoding="utf-8")
+        res = regrid_mod.regrid_to_input(out_html, in_html)
+        entry = {"file": name, "input": in_path}
+        entry.update({k: res.get(k) for k in
+                      ("ok", "status", "input_paragraphs", "output_paragraphs",
+                       "result_paragraphs", "similarity", "unmatched_boundaries", "note")})
+        if args.apply and res.get("ok") and res.get("html") and \
+                str(res.get("status", "")).startswith("repaired"):
+            os.makedirs(backup_dir, exist_ok=True)
+            shutil.copy2(out_path, os.path.join(backup_dir, name + ".orig"))
+            Path(out_path).write_text(res["html"], encoding="utf-8")
+            entry["written"] = out_path
+        results.append(entry)
+    return {"ok": all(r.get("ok") for r in results), "command": "regrid",
+            "apply": bool(args.apply), "project": project, "input_dir": input_dir,
+            "results": results}
 
 
 def main(argv: list[str] | None = None) -> int:

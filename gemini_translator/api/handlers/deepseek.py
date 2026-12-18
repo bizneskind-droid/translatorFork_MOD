@@ -1,6 +1,8 @@
 import aiohttp
 import asyncio
 import json
+import sys
+import os
 import time
 from ..base import BaseApiHandler
 from ..errors import (
@@ -31,6 +33,23 @@ class DeepseekApiHandler(BaseApiHandler):
         else:
             thinking_enabled = bool(getattr(self.worker, "thinking_enabled", False))
 
+        # Точечная модель может жить на ЧУЖОМ endpoint (model_config["base_url"]),
+        # который говорит на OpenAI-диалекте (проверено на dphn, гл.190):
+        #   thinking:{type:disabled} он игнорирует — reasoning всё равно идёт;
+        #   chat_template_kwargs:{thinking:false} — честно выключает;
+        # флаг в конфиге модели (thinking_dialect) выбирает, какой диалект слать.
+        dialect = str(model_config.get("thinking_dialect") or "").strip().lower()
+        if dialect == "chat_template":
+            if not thinking_enabled:
+                payload["reasoning_effort"] = "none"
+                payload["chat_template_kwargs"] = {"thinking": False}
+                return
+            # thinking БЕЗ ограничения бюджета: ни reasoning_effort, ни
+            # reasoning_budget не шлём — модель думает сколько нужно, ответ
+            # получает весь max_tokens (неурезанный, т.к. cap не задан).
+            payload.pop("temperature", None)
+            return
+
         payload["thinking"] = {"type": "enabled" if thinking_enabled else "disabled"}
         if not thinking_enabled:
             return
@@ -57,10 +76,18 @@ class DeepseekApiHandler(BaseApiHandler):
             return False
         
         self.worker.api_key = client_override.api_key
+        # ДИАГНОСТИКА 2026-10-27 (временно): dphn отдаёт ключ с ошибкой — видно,
+        # какой именно Authorization уходит. Убрать после разбора.
+        print(f"[DPHN DIAG] key_len={len(str(self.worker.api_key))} "
+              f"head={str(self.worker.api_key)[:6]!r} tail={str(self.worker.api_key)[-4:]!r}",
+              file=sys.stderr, flush=True)
         # Дефолтная модель для DeepSeek
         self.worker.model_id = self.worker.model_config.get("id", "deepseek-chat")
         # Берем URL из конфига или ставим дефолт
-        self.base_url = self.worker.provider_config.get("base_url", "https://api.deepseek.com/chat/completions")
+        # Модель может быть привязана к своему endpoint'у (model_config["base_url"]):
+        # провайдер-ключ остаётся тот же, а ходим на адрес конкретной модели.
+        self.base_url = (self.worker.model_config.get("base_url")
+                         or self.worker.provider_config.get("base_url", "https://api.deepseek.com/chat/completions"))
         
         self._proactive_session_init()
         return True
@@ -94,6 +121,9 @@ class DeepseekApiHandler(BaseApiHandler):
         elif allow_incomplete:
             payload["max_tokens"] = int(self.worker.model_config.get("max_output_tokens", 8192) * 0.98)
 
+        if os.environ.get("DPHN_TRACE"):
+            print(f"[DPHN TRACE] url={self.base_url}", file=sys.stderr, flush=True)
+            print("[DPHN TRACE] " + json.dumps({k: v for k, v in payload.items() if k != "messages"}, ensure_ascii=False), file=sys.stderr, flush=True)
         self._debug_record_request(
             {
                 "method": "POST",
