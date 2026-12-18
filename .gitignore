@@ -53,6 +53,11 @@ translatorFork_MOD-source-*.zip
 
 # Temporary local files
 _tmp_*
+*.bak
+*.bak-*
+nltk_data/
+pow/
+graphify-out/
 
 # OS and editor files
 .idea/
