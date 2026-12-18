@@ -26,6 +26,7 @@ the text the user already read.
 
 from __future__ import annotations
 
+import codecs
 import html
 import json
 import os
@@ -476,36 +477,51 @@ def _read_openai_sse(resp) -> tuple[str, str | None, int]:
     """
     content, reasoning_chars, finish_reason = "", 0, None
     buffer = ""
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+
+    def _consume_line(raw_line: str) -> bool:
+        nonlocal content, reasoning_chars, finish_reason
+        line = raw_line.strip()
+        if not line or not line.startswith("data:"):
+            return False
+        data_str = line[len("data:"):].strip()
+        if data_str == "[DONE]":
+            return True
+        try:
+            piece = json.loads(data_str)
+        except json.JSONDecodeError:
+            return False
+        if not isinstance(piece, dict):
+            return False
+        for choice in piece.get("choices") or []:
+            delta = choice.get("delta") or {}
+            if delta.get("content"):
+                content += delta["content"]
+            reasoning = delta.get("reasoning") or delta.get("reasoning_content")
+            if reasoning:
+                reasoning_chars += len(reasoning)
+            if choice.get("finish_reason"):
+                finish_reason = choice["finish_reason"]
+        return False
+
     while True:
         # read1 возвращает то, что уже пришло (обычно один-два SSE-кадра),
         # не дожидаясь заполнения буфера как resp.read(n).
         chunk = resp.read1(65536)
         if not chunk:
             break
-        buffer += chunk.decode("utf-8", "replace")
+        buffer += decoder.decode(chunk, final=False)
         while "\n" in buffer:
             line, buffer = buffer.split("\n", 1)
-            line = line.strip()
-            if not line or not line.startswith("data:"):
-                continue
-            data_str = line[len("data:"):].strip()
-            if data_str == "[DONE]":
+            if _consume_line(line):
                 return content, finish_reason, reasoning_chars
-            try:
-                piece = json.loads(data_str)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(piece, dict):
-                continue
-            for choice in piece.get("choices") or []:
-                delta = choice.get("delta") or {}
-                if delta.get("content"):
-                    content += delta["content"]
-                reasoning = delta.get("reasoning") or delta.get("reasoning_content")
-                if reasoning:
-                    reasoning_chars += len(reasoning)
-                if choice.get("finish_reason"):
-                    finish_reason = choice["finish_reason"]
+
+    buffer += decoder.decode(b"", final=True)
+    if buffer:
+        for line in buffer.splitlines():
+            if _consume_line(line):
+                return content, finish_reason, reasoning_chars
+
     return content, finish_reason, reasoning_chars
 
 
@@ -776,6 +792,9 @@ def review_package(*, cn_epub: str, chapters: list[str], project_folder: str,
             reply = call_model(endpoint, headers, model_id, prompt, budget,
                                timeout, anthropic=anthropic)
             break
+        except SilentModelError as exc:
+            return [(c, {"chapter": c, "ok": False, "status": "silent_model",
+                         "error": str(exc), "source_file": f}) for c, f, t in items]
         except EmptyContentError as exc:
             last_error = exc
             continue
@@ -935,6 +954,9 @@ def review_chapter(*, cn_epub: str, chapter_rel: str, translated_html: str,
             reply = call_model(endpoint, headers, model_id, prompt, budget,
                                timeout, anthropic=anthropic)
             break
+        except SilentModelError as exc:
+            return {"chapter": chapter_rel, "ok": False, "status": "silent_model",
+                    "error": str(exc), "glossary_terms": len(entries)}
         except EmptyContentError as exc:
             last_error = exc
             continue
@@ -942,13 +964,7 @@ def review_chapter(*, cn_epub: str, chapter_rel: str, translated_html: str,
             return {"chapter": chapter_rel, "ok": False, "status": "api_error",
                     "error": str(exc), "glossary_terms": len(entries)}
     if reply is None:
-        # Молчание модели — не «сетевой сбой»: повторять ту же модель
-        # бессмысленно, cli.execute_stage по статусу silent_model снижает
-        # agy/High -> Medium сразу. Статус выводим из текста ошибки, потому что
-        # тут теряется тип исключения (SilentModelError -> EmptyContentError).
-        silent = "не выдал ни одного символа" in str(last_error)
-        return {"chapter": chapter_rel, "ok": False,
-                "status": "silent_model" if silent else "api_error",
+        return {"chapter": chapter_rel, "ok": False, "status": "api_error",
                 "error": "3 попытки: %s" % last_error, "glossary_terms": len(entries)}
 
     cleaned = extract_html(reply)

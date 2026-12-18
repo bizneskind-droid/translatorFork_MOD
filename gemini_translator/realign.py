@@ -199,6 +199,8 @@ def realign_chapter(*, source_epub: str, chapter_rel: str, translated_html: str,
             reply = rv.call_model(endpoint, headers, model_id, prompt, budget,
                                   timeout, anthropic=anthropic)
             break
+        except rv.SilentModelError as exc:
+            return {**base, "ok": False, "status": "silent_model", "error": str(exc)}
         except rv.EmptyContentError as exc:
             last = exc
         except Exception as exc:  # noqa: BLE001 — сеть/лимиты: наружу статусом

@@ -100,8 +100,13 @@ class BaseApiHandler:
             str(self.proxy_settings.get('pass') or ''),
         )
 
-    async def _get_or_create_session_internal(self, api_timeout=600):
+    async def _get_or_create_session_internal(self, api_timeout=None):
         """[Внутренний] Лениво создает сессию."""
+        if api_timeout is None:
+            worker = getattr(self, "worker", None)
+            provider_config = getattr(worker, "provider_config", None) or {}
+            base_timeout = provider_config.get("base_timeout") if isinstance(provider_config, dict) else None
+            api_timeout = 600 if base_timeout is None else base_timeout
         desired_proxy_signature = self._get_proxy_signature()
         desired_ssl_context_signature = _get_ssl_context_signature()
         existing_session = getattr(_thread_local, "session", None)
@@ -453,16 +458,16 @@ class BaseApiHandler:
         if is_aiohttp_error or is_disconnect or isinstance(e, NetworkError):
             self._force_session_reset()
         
-        if ("http error" in error_text and "403" in error_text) or ("http 403" in error_text):
-            raise LocationBlockedError(f"Ошибка доступа 403") from e
-        
-        # Далее стандартная классификация для ретраев
+        # Сначала пробрасываем уже классифицированные исключения, чтобы 403 не переписывал типизированные ошибки
         if isinstance(e, (
             NetworkError, TemporaryRateLimitError, RateLimitExceededError, LocationBlockedError, ModelNotFoundError
         )):
             raise e
+
+        if ("http error" in error_text and "403" in error_text) or ("http 403" in error_text):
+            raise LocationBlockedError(f"Ошибка доступа 403") from e
         
-        if "сannot connect to host" in error_text or "getaddrinfo failed" in error_text:
+        if "cannot connect to host" in error_text or "getaddrinfo failed" in error_text:
             raise NetworkError(f"Нет связи с сервером, или нет интернета.", delay_seconds=60) from e
         
 

@@ -39,6 +39,7 @@ from ..base import BaseApiHandler
 from ..errors import (
     ContentFilterError,
     NetworkError,
+    PartialGenerationError,
     RateLimitExceededError,
     ModelNotFoundError,
     ValidationFailedError,
@@ -88,6 +89,17 @@ class AgyApiHandler(BaseApiHandler):
 
     # Уровни, которые понимает `agy --effort`.
     _VALID_EFFORT = {"low", "medium", "high", "xhigh", "max"}
+    _CONTENT_FILTER_PHRASES = (
+        "content policy",
+        "content filter",
+        "safety filter",
+        "prohibited_content",
+        "content_filter",
+        "blocked",
+        "policy",
+        "safety",
+        "filter",
+    )
 
     def setup_client(self, client_override=None, proxy_settings=None):
         # HTTP-сессия не нужна, но базовый setup сохраняет proxy_settings и пр.
@@ -287,6 +299,7 @@ class AgyApiHandler(BaseApiHandler):
         got_result = False
         stdin_task = None
         stderr_task = None
+        process_reaped = False
         try:
             stdin_task = asyncio.create_task(
                 _feed_stdin(process.stdin, full_prompt.encode("utf-8"))
@@ -307,41 +320,37 @@ class AgyApiHandler(BaseApiHandler):
                     except asyncio.TimeoutError:
                         process.kill()
                         await process.wait()
+                process_reaped = True
             except ProcessLookupError:
-                pass
+                process_reaped = True
 
             # Добираем stderr
             try:
                 stderr_data = await asyncio.wait_for(stderr_task, timeout=2.0)
-            except (asyncio.TimeoutError, asyncio.CancelledError):
+            except asyncio.TimeoutError:
                 stderr_task.cancel()
                 stderr_data = b""
 
         except asyncio.TimeoutError:
-            if stdin_task and not stdin_task.done():
-                stdin_task.cancel()
-            if stderr_task and not stderr_task.done():
-                stderr_task.cancel()
-            try:
-                process.kill()
-            except ProcessLookupError:
-                pass
-            await process.wait()
             raise NetworkError(
                 f"agy не ответил за {self.timeout} секунд (задача будет перезапущена).",
                 delay_seconds=30,
             )
-        except asyncio.CancelledError:
-            if stdin_task and not stdin_task.done():
-                stdin_task.cancel()
-            if stderr_task and not stderr_task.done():
-                stderr_task.cancel()
-            try:
-                process.kill()
-            except ProcessLookupError:
-                pass
-            raise
         finally:
+            if not process_reaped and process.returncode is None:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+                await process.wait()
+            for task in (stdin_task, stderr_task):
+                if task is not None:
+                    if not task.done():
+                        task.cancel()
+                    try:
+                        await task
+                    except (asyncio.CancelledError, Exception):
+                        pass
             shutil.rmtree(workdir, ignore_errors=True)
 
         stdout_text = stdout_data.decode("utf-8", errors="replace").strip()
@@ -562,10 +571,18 @@ class AgyApiHandler(BaseApiHandler):
 
         status = str(result_event.get("status") or "").upper()
         if status and status != "SUCCESS":
-            # Если agy вернул статус ошибки из-за отсечки токенов, но модель успешно продолжила
-            # генерацию и отдала валидный HTML с абзацами — принимаем результат
-            if not (re.search(r"<p\b", text, re.I) and not foreign_steps):
+            try:
                 self._raise_for_result_error(result_event)
+            except NetworkError:
+                if text.strip() and not foreign_steps:
+                    if allow_incomplete:
+                        return text
+                    raise PartialGenerationError(
+                        f"agy прервал генерацию (status={status})",
+                        partial_text=text,
+                        reason=status,
+                    )
+                raise
 
         if foreign_steps:
             raise ValidationFailedError(
@@ -628,7 +645,7 @@ class AgyApiHandler(BaseApiHandler):
                 "Нужен исходящий трафик из поддерживаемого региона.",
                 delay_seconds=60,
             )
-        if any(k in blob for k in ("content", "blocked", "policy", "safety", "filter")):
+        if any(k in blob for k in self._CONTENT_FILTER_PHRASES):
             raise ContentFilterError(
                 "Antigravity заблокировал запрос (content policy). Глава пропущена."
             )
@@ -647,7 +664,7 @@ class AgyApiHandler(BaseApiHandler):
             raise RateLimitExceededError(
                 f"Antigravity CLI не авторизован: {blob[:300]}"
             )
-        if any(k in blob for k in ("content", "blocked", "policy", "safety", "filter")):
+        if any(k in blob for k in self._CONTENT_FILTER_PHRASES):
             raise ContentFilterError(
                 f"Antigravity заблокировал запрос: {blob[:300]}"
             )

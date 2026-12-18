@@ -1,8 +1,11 @@
 # -*- coding: utf-8 -*-
 
+import logging
 import os
 import re
 import zipfile
+
+logger = logging.getLogger(__name__)
 
 from .base_processor import BaseTaskProcessor
 from gemini_translator.api.errors import ValidationFailedError, PartialGenerationError
@@ -190,7 +193,7 @@ class EpubSingleFileProcessor(BaseTaskProcessor):
             is_valid, reason, validated_html = validate_html_structure(original_body_with_placeholders, cleaned_response)
             if not is_valid:
                 from gemini_translator.utils.realign import try_realign_translated_html
-                self.worker.logger.warning(f"🔄 [REALIGN] Попытка выравнивания структуры через модель ({reason}).")
+                logger.warning(f"🔄 [REALIGN] Попытка выравнивания структуры через модель ({reason}).")
                 realigned = try_realign_translated_html(
                     original_body_with_placeholders, cleaned_response, worker=self.worker
                 )
@@ -199,18 +202,18 @@ class EpubSingleFileProcessor(BaseTaskProcessor):
                         original_body_with_placeholders, realigned
                     )
                     if is_valid_re:
-                        self.worker.logger.info("✅ [REALIGN] Структура успешно выровнена моделью.")
+                        logger.info("✅ [REALIGN] Структура успешно выровнена моделью.")
                         is_valid = True
                         validated_html = val_re
                     else:
-                        self.worker.logger.warning(f"[REALIGN] Результат Re-align не прошел валидацию: {reason_re}")
+                        logger.warning(f"[REALIGN] Результат Re-align не прошел валидацию: {reason_re}")
                         validated_html = val_re
             if not is_valid:
                 orig_len = len(original_body_with_placeholders)
                 trans_len = len(validated_html or cleaned_response)
                 is_substantial = trans_len > 200 and (orig_len == 0 or trans_len >= orig_len * 0.35)
                 if is_substantial:
-                    self.worker.logger.warning(
+                    logger.warning(
                         f"⚠️ [WORKER] Несоответствие структуры ({reason}), но перевод сохранён ({trans_len} символов) для последующего Re-align в конвейере."
                     )
                 else:

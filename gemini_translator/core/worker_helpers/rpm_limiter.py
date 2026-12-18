@@ -7,23 +7,20 @@ class RPMLimiter:
     Версия 2.0: Добавлены методы для сброса и принудительного ожидания.
     """
     def __init__(self, rpm_limit: int):
+        self.lock = threading.Lock()
+        self.last_request_time = 0
         if rpm_limit <= 0:
-            self.rpm_limit, self.interval = 0, 0
-
-            self.can_proceed = lambda: True
-            self.reset = lambda: None
-            self.update_last_request_time = lambda: None
+            self.rpm_limit = 0
+            self.interval = 0
             return
-        
 
         self.rpm_limit = rpm_limit
         self.interval = 60.0 / self.rpm_limit
-        self.lock = threading.Lock()
-        self.last_request_time = 0
 
     def can_proceed(self) -> bool:
-
         with self.lock:
+            if self.rpm_limit <= 0:
+                return True
             now = time.time()
             elapsed = now - self.last_request_time
             if elapsed >= self.interval:
@@ -50,6 +47,8 @@ class RPMLimiter:
         Пересчитывает интервал.
         """
         with self.lock:
+            if self.rpm_limit <= 0:
+                return
             # Считаем, на сколько нужно уменьшить
             reduction = int(self.rpm_limit * (percentage / 100.0))
             # Уменьшаем, но гарантируем, что останется хотя бы 1
@@ -70,6 +69,8 @@ class RPMLimiter:
         дополнительного интервала RPM.
         """
         with self.lock:
+            if self.rpm_limit <= 0:
+                return
             # T_next = Момент в будущем, когда мы хотим разрешить следующий запрос
             next_allowed_time = time.time() + delay
             
@@ -84,5 +85,7 @@ class RPMLimiter:
         Используется для синхронизации с внешним источником времени.
         """
         with self.lock:
+            if self.rpm_limit <= 0:
+                return
             self.last_request_time = timestamp
 
