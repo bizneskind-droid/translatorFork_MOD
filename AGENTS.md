@@ -60,6 +60,13 @@
 .venv/bin/pytest -q tests/
 ```
 
+## Граф кодовой базы (`graphify-out/`)
+
+- В корне собран граф `graphify-out/graph.json` (AST + семантика по `AGENTS.md`/промптам; UI, `gemini_reader_v3.py`, `main*.py`, `ranobelib/`, `docs/` исключены через `.graphifyignore`).
+- При вопросах по архитектуре, связям и контрактам сначала запрашивать граф: `graphify query "<вопрос>" --graph graphify-out/graph.json` (или `path` / `explain` / `affected`), затем сверять ключевые места с живым кодом.
+- После правок Python-кода обновлять AST без LLM: `graphify update .` (семантический слой и названия сообществ сохраняются).
+- После заметных правок `AGENTS.md` или промптов в `config/` обновлять семантический слой по `/home/almaz/.hermes/skills/graphify/SKILL.md` + `references/extraction-spec.md` (в T3 Code / `agy` — делегировать на `antigravity_2`).
+
 ## Гигиена git и крупных апдейтов
 
 - Все правки коммитить в `main`; не плодить `.bak*`, `local-patches/` и кэши (`nltk_data/`, `pow/`, `graphify-out/` уже в `.gitignore`).

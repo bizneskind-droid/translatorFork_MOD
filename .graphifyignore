@@ -1,0 +1,10 @@
+# Focus graphify on the headless CLI & translation pipeline (per AGENTS.md)
+gemini_translator/ui/
+gemini_reader_v3.py
+main.py
+main_translator_only.py
+ranobelib/
+docs/
+*.spec
+build*.bat
+build*.sh
