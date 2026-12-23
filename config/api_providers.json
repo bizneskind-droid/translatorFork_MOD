@@ -1551,6 +1551,19 @@
           "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1"
         }
       },
+      "Gemini Helium (High)": {
+        "id": "gemini-helium-high",
+        "rpm": 5,
+        "needs_chunking": true,
+        "max_concurrent_requests": 1,
+        "max_output_tokens": 32000,
+        "context_length": 200000,
+        "min_thinking_budget": false,
+        "env": {
+          "HOME": "/home/almaz/.agy-homes/shibuya",
+          "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1"
+        }
+      },
       "Gemini 4 Neon (High)": {
         "id": "gemini-4-neon-high",
         "rpm": 5,

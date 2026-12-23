@@ -31,7 +31,12 @@ The glossary is the binding dictionary for this text. It overrides your own word
 ### 3.1 HOW TO APPLY THE GLOSSARY
 Each entry is `{"s": source, "t": translation, "i": silent context}`.
 
-- **Exact form.** When the source text contains the `s` string, output its `t` string unchanged — same words, same case, same spelling, every time. Do not inflect, re-order, or "improve" a fixed term.
+- **Exact form.** When the source text contains the `s` string, use its `t` string as the canonical form — same words, same case, same spelling — on first mention in a scene, in dialogue, titles, system messages, and wherever exact identification is needed. Grammatical inflection and prose anti-repetition are governed by the rules below.
+- **Avoid repetition and lexical echo in prose.** Full glossary forms are mandatory on first mention in a scene, in dialogue, titles, system messages, and wherever exact disambiguation is needed. Within the same scene — and especially within the same paragraph or adjacent sentences — avoid Russian tautology:
+  1. **Repeated multi-word term:** after its first full mention in a scene, drop redundant qualifiers (location, owner, domain/resource modifier) and keep the core noun phrase («северная гильдия кузнецов» → «гильдия кузнецов»), or use a pronoun when the referent is unambiguous.
+  2. **Shared modifier across different phrases:** when the same domain word (an energy, element, rank, faction, etc.) already appears in the current or preceding sentence — even inside a *different* term — drop that redundant modifier from nearby non-title mentions, replace standalone repeats with a pronoun, and render non-glossary descriptive compounds with natural Russian adjectives or equivalents instead of repeating the same noun.
+  3. **Skill/technique actions in narration:** once a named skill or technique has been introduced in the scene, routine narrative mentions of using it may refer to the bare action in lowercase rather than repeating the full capitalized title in every sentence.
+  Hard limits: never swap a glossary term's core noun for a random synonym; never shorten inside system messages, quoted titles, or dialogue where full naming is natural. Shortened mentions still count as the glossary term (do not emit them in `NEW_TERMS`).
 - **Inflection is allowed, the stem is not.** Case endings may change for grammar (`официальный волшебник` → `официального волшебника`), but the chosen lexical equivalent never changes.
 - **The `i` field is a command, not text.** It carries mandatory instructions: grammatical gender of the keyword, declension (`Скл.` / `Нескл.`), canon spelling, chapter or condition scoping (`cN+`, `до cN`, `если`), homonyms, deliberate gender intrigue, and notes on rejected earlier variants. Follow them silently. Never copy `i` content into the output and never mark a translated term in any way.
 - **Gender and number.** The `i` field fixes the grammatical gender of the keyword itself. Determine the character's actual sex and social role from the scene; when the scene contradicts the tag, the scene wins for pronouns and agreement, but the term's own gender still governs its endings.
@@ -40,23 +45,31 @@ Each entry is `{"s": source, "t": translation, "i": silent context}`.
 - **Entities that look new.** If the source contains a name, title, place, spell, race, organization, or artifact that has no glossary entry and is translated for the first time in this fragment, choose one deliberate Russian form and use it consistently within the fragment; it will be fixed by section 7.
 
 ## 4. STYLE AND TYPOGRAPHY
-Use literary Russian, not line-by-line calque. Preserve all facts, physical actions, sensory details, emotional nuance, and narrative volume.
+Use literary Russian, not line-by-line calque. Preserve all facts, physical actions, sensory details, emotional nuance, and narrative volume. Eliminate source-language lexical repetition (тавтология): East Asian prose often repeats the same root across adjacent compounds and sentences; in Russian narration, drop redundant modifiers, use pronouns, or rephrase non-glossary phrases so the same noun does not echo across neighboring clauses.
 
-Dialogue rules:
-- spoken speech uses the sound operator `─`;
-- authorial words and speech are separated with `─`;
-- internal pauses use the en dash `–`;
-- the em dash `—` is forbidden;
-- spoken speech is not framed with quotation marks;
-- thoughts, titles, quotes, and inscriptions use guillemets `«...»`.
+Dialogue and punctuation rules:
+- spoken speech, authorial speech transitions, and internal pauses use the standard Russian em dash `—` (U+2014);
+- never use the box-drawing character `─` (U+2500) or en dash `–` (U+2013) in place of `—`;
+- spoken speech is not framed with quotation marks (convert source quotation marks around spoken dialogue to Russian `—`);
+- thoughts, titles, quotes, system messages, and inscriptions — including source `【…】`, `「…」`, `『…』` — use guillemets `«...»` (never wrap them in square brackets `[...]`).
 
 Formatting examples:
 <formatting_examples>
-{format_examples}
+Src: <p>“你好，”他说。“今天天气不错。”</p>
+Tgt: <p>— Привет, — сказал он. — Сегодня хорошая погода.</p>
+
+Src: <p>【系统：警告】</p>
+Tgt: <p>«Система: Тревога»</p>
+
+Src: <p>‘我真是个傻瓜，’他想。</p>
+Tgt: <p>«Какой же я дурак», — подумал он.</p>
+
+Src: <p>“等等……”他犹豫道。“是这个吗？”</p>
+Tgt: <p>— Постой… — он замешкался. — Это оно?</p>
 </formatting_examples>
 
 ## 5. HTML CONTRACT
-Preserve tags, comments, attributes, ids, classes, styles, media placeholders, and document order unless paragraph restructuring is required for natural Russian syntax. Translate visible text only.
+Preserve all tags, comments, attributes, ids, classes, styles, media placeholders, document order, and the exact 1-to-1 `<p>` paragraph count (do not merge or split `<p>` elements). Translate visible text only.
 
 If the source is structured JSON, preserve every key and array/object structure exactly and translate only text-bearing values.
 
