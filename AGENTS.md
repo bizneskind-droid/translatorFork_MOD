@@ -20,7 +20,7 @@
 **API и конфиги:**
 - `gemini_translator/api/` (`base.py`, `config.py`, `errors.py`, `factory.py`, `managers.py`) и `api/handlers/` (`gemini.py`, `deepseek.py`, `openrouter.py` [также `neuroapi`, `boss`, `tokenharbor`], `hermes.py` [Anthropic Messages], `agy.py`, `agentrouter.py`, `local.py` и др.).
 - `config/api_providers.json` — провайдеры, модели, лимиты и `file_suffix`.
-- `config/*_prompt.txt`, `config/internal_prompts.json`, `config/consistency_prompts.json` — промпты и правила книг (`hundred_reigns_*`, `pow_*`, `my_divine_diary_*`).
+- `config/default_prompt.txt`, `config/default_sequential_prompt.txt`, `config/review_prompt.txt`, `config/default_polish_prompt.txt`, `config/default_realign_prompt.txt`, `config/default_glossary_prompt.txt` — универсальные стандартные промпты стадий (единая типографика `—`, контракт `<p>` 1-в-1, поддержка пакетных маркеров в `review`/`polish`); `config/internal_prompts.json`, `config/consistency_prompts.json` и книжные профили (`hundred_reigns_*`, `pow_*`, `my_divine_diary_*`).
 
 ## Куда НЕ лезть при CLI-задачах
 

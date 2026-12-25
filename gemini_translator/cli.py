@@ -1735,11 +1735,11 @@ def command_pipeline(args) -> dict:
         fb_chain = [(fallback_p, fallback_m)]
     rev_provider = getattr(args, "review_provider", None) or provider
     rev_model = getattr(args, "review_model", None) or ("Gemini 3.8 Flash (High)" if rev_provider == "agy" else (model if rev_provider == provider else "DeepSeek V4 Flash (AR)"))
-    glossary = getattr(args, "glossary", None) or "/home/almaz/projects/hundred-reigns/glossary/glossary.json"
-    prompt_file = getattr(args, "prompt_file", None) or "config/hundred_reigns_prompt.txt"
-    rev_prompt_file = getattr(args, "review_prompt_file", None) or "config/hundred_reigns_review_prompt.txt"
-    pol_prompt_file = getattr(args, "polish_prompt_file", None) or "config/hundred_reigns_polish_prompt.txt"
-    realign_prompt_file = getattr(args, "realign_prompt_file", None) or "config/hundred_reigns_realign_prompt.txt"
+    glossary = getattr(args, "glossary", None)
+    prompt_file = getattr(args, "prompt_file", None) or "config/default_prompt.txt"
+    rev_prompt_file = getattr(args, "review_prompt_file", None) or "config/review_prompt.txt"
+    pol_prompt_file = getattr(args, "polish_prompt_file", None) or "config/default_polish_prompt.txt"
+    realign_prompt_file = getattr(args, "realign_prompt_file", None) or "config/default_realign_prompt.txt"
     timeout_sec = getattr(args, "timeout", None) or 600
     retries = getattr(args, "retries", None) or 2
     primary_chain = [(provider, model)]
@@ -2388,9 +2388,9 @@ def build_parser() -> argparse.ArgumentParser:
                                "Overrides single --fallback-provider/--fallback-model.")
     pipeline.add_argument("--review-provider", default=None, help="Provider for review/polish (defaults to primary provider).")
     pipeline.add_argument("--review-model", default=None, help="Model for review/polish (defaults to primary model).")
-    pipeline.add_argument("--review-prompt-file", default="config/hundred_reigns_review_prompt.txt", help="Review prompt file.")
-    pipeline.add_argument("--polish-prompt-file", default="config/hundred_reigns_polish_prompt.txt", help="Polish prompt file.")
-    pipeline.add_argument("--realign-prompt-file", default="config/hundred_reigns_realign_prompt.txt", help="Realign prompt file.")
+    pipeline.add_argument("--review-prompt-file", default="config/review_prompt.txt", help="Review prompt file.")
+    pipeline.add_argument("--polish-prompt-file", default="config/default_polish_prompt.txt", help="Polish prompt file.")
+    pipeline.add_argument("--realign-prompt-file", default="config/default_realign_prompt.txt", help="Realign prompt file.")
     pipeline.add_argument('--retries', type=int, default=2, help='Max attempts for primary provider before fallback (default: 2)')
     pipeline.add_argument('--insert-epub', action='store_true', help='Insert finished chapter into RU EPUB')
     pipeline.add_argument('--publish', action='store_true', help='Publish RU EPUB to WebDAV')
